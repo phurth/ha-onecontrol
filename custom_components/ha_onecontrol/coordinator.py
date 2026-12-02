@@ -656,6 +656,14 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # gateways.
         self._cover_command_tasks: dict[str, asyncio.Task] = {}
         self._cover_gen: dict[str, int] = {}  # generation per cover key, bumped on new command
+        # Hold-to-run (ha_onecontrol.hold_cover): while a key is here, the running
+        # repeater stops once time.monotonic() passes the deadline. Each hold call
+        # extends it, like keeping the panel button pressed.
+        self._cover_hold_until: dict[str, float] = {}
+        self._cover_hold_direction: dict[str, int] = {}
+        # Keys whose hold start is still setting up (the CAN session can take ~3.5s
+        # before the repeater exists); repeats arriving meanwhile only extend.
+        self._cover_hold_starting: set[str] = set()
 
         # ── Data freshness tracking ──────────────────────────────────
         self._last_event_time: float = 0.0  # monotonic timestamp
@@ -1612,6 +1620,15 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 async with asyncio.timeout(COVER_START_TIMEOUT_S):
                     while started is None:
+                        if self._cover_hold_expired(cover_key):
+                            _LOGGER.info(
+                                "CAN BLE: cover hold released before the motor started key=%s — stopping",
+                                cover_key,
+                            )
+                            await self._can_cover_stop_bounded(device_id, label="hold-released")
+                            self._clear_cover_hold(cover_key)
+                            stop_sent = True
+                            return
                         if self._cover_gen.get(cover_key, 0) != gen:
                             _LOGGER.debug("Cover repeater EXIT key=%s gen=%d (current=%d)", cover_key, gen, self._cover_gen.get(cover_key, 0))
                             handed_off = True
@@ -1625,6 +1642,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             if not await self._ensure_remote_control_session(self._client, device_id):
                                 await asyncio.sleep(0.5)
                                 continue
+                        if self._cover_hold_expired(cover_key):
+                            # Released while the session was being set up.
+                            continue
                         _LOGGER.debug(
                             "CAN BLE: cover repeater TX device=0x%02X direction=%s",
                             device_id,
@@ -1660,6 +1680,16 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if self._cover_gen.get(cover_key, 0) != gen:
                         _LOGGER.debug("Cover repeater EXIT key=%s gen=%d (current=%d)", cover_key, gen, self._cover_gen.get(cover_key, 0))
                         handed_off = True
+                        return
+                    # Hold-to-run: the hold calls stopped arriving.
+                    if self._cover_hold_expired(cover_key):
+                        _LOGGER.info(
+                            "CAN BLE: cover hold released key=%s direction=%s after %.1fs — sending STOP",
+                            cover_key, direction_name, time.monotonic() - started,
+                        )
+                        await self._can_cover_stop_bounded(device_id, label="hold-released")
+                        self._clear_cover_hold(cover_key)
+                        stop_sent = True
                         return
                     # Normal end of travel: send STOP and stop repeating.
                     if time.monotonic() - started >= travel:
@@ -1707,6 +1737,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 if cover_key in self._cover_command_tasks and self._cover_command_tasks[cover_key] is asyncio.current_task():
                     del self._cover_command_tasks[cover_key]
+                    self._clear_cover_hold(cover_key)
             except Exception:
                 pass
             # Hand the device back to the physical panel.  Scheduled rather than
@@ -1778,6 +1809,15 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 async with asyncio.timeout(COVER_START_TIMEOUT_S):
                     while started is None:
+                        if self._cover_hold_expired(cover_key):
+                            _LOGGER.info(
+                                "H-Bridge: cover hold released before the motor started key=%s — stopping",
+                                cover_key,
+                            )
+                            await self._hbridge_cover_stop_bounded(table_id, device_id, label="hold-released")
+                            self._clear_cover_hold(cover_key)
+                            stop_sent = True
+                            return
                         if not (self._client and self._connected):
                             _LOGGER.debug("H-Bridge repeater waiting for reconnect (device=0x%02X)", device_id)
                             await asyncio.sleep(0.5)
@@ -1802,6 +1842,15 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Phase 2 — hold the direction for the travel time.
             async with asyncio.timeout(ceiling):
                 while True:
+                    if self._cover_hold_expired(cover_key):
+                        _LOGGER.info(
+                            "H-Bridge: cover hold released key=%s direction=%s after %.1fs — sending STOP",
+                            cover_key, direction_name, time.monotonic() - started,
+                        )
+                        await self._hbridge_cover_stop_bounded(table_id, device_id, label="hold-released")
+                        self._clear_cover_hold(cover_key)
+                        stop_sent = True
+                        return
                     if time.monotonic() - started >= travel:
                         _LOGGER.info(
                             "H-Bridge: cover travel complete key=%s direction=%s after %.1fs — sending STOP",
@@ -1833,8 +1882,62 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 if cover_key in self._cover_command_tasks and self._cover_command_tasks[cover_key] is asyncio.current_task():
                     del self._cover_command_tasks[cover_key]
+                    self._clear_cover_hold(cover_key)
             except Exception:
                 pass
+
+    def _cover_hold_expired(self, cover_key: str) -> bool:
+        """True when this cover runs in hold mode and its hold window has lapsed."""
+        hold_until = getattr(self, "_cover_hold_until", {}).get(cover_key)
+        return hold_until is not None and time.monotonic() >= hold_until
+
+    def _clear_cover_hold(self, cover_key: str) -> None:
+        getattr(self, "_cover_hold_until", {}).pop(cover_key, None)
+        getattr(self, "_cover_hold_direction", {}).pop(cover_key, None)
+
+    def _cover_key_for(self, table_id: int, device_id: int) -> str:
+        """Cover key as the repeaters use it (CAN gateways are single-bus: table 0)."""
+        return _device_key(0, device_id) if self._is_can_ble else _device_key(table_id, device_id)
+
+    async def async_cover_hold(
+        self, table_id: int, device_id: int, direction: int, window_s: float
+    ) -> None:
+        """Run a cover only while this keeps being called (hold-to-run).
+
+        ``direction`` — 0x01 open/extend, 0x02 close/retract. The first call
+        starts the motor like a normal open/close; each call (re)arms a
+        ``window_s`` deadline, and the repeater sends STOP once it lapses. Calls
+        in the same direction while the cover runs in hold mode only push the
+        deadline out, so the motor keeps running smoothly. Made for Home
+        Assistant 2026.12's "Button held" trigger repeating at an interval: when
+        the button is released (or a repeat is lost) the calls stop and so does
+        the motor, as with the physical panel. Travel time and the safety
+        ceiling still cap the run.
+        """
+        cover_key = self._cover_key_for(table_id, device_id)
+        deadline = time.monotonic() + window_s
+        task = self._cover_command_tasks.get(cover_key)
+        same_hold = (
+            cover_key in self._cover_hold_until
+            and self._cover_hold_direction.get(cover_key) == direction
+        )
+        if same_hold and (
+            cover_key in self._cover_hold_starting
+            or (task is not None and not task.done())
+        ):
+            self._cover_hold_until[cover_key] = deadline
+            return
+        self._cover_hold_until[cover_key] = deadline
+        self._cover_hold_direction[cover_key] = direction
+        _LOGGER.info(
+            "Cover hold %s key=%s window=%.1fs",
+            "OPEN" if direction == 0x01 else "CLOSE", cover_key, window_s,
+        )
+        self._cover_hold_starting.add(cover_key)
+        try:
+            await self.async_cover(table_id, device_id, direction, hold=True)
+        finally:
+            self._cover_hold_starting.discard(cover_key)
 
     def _cancel_cover_task(self, cover_key: str) -> None:
         """Cancel and remove any repeating cover task for *cover_key*."""
@@ -1857,12 +1960,16 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self.async_send_command(cmd)
 
     async def async_cover(
-        self, table_id: int, device_id: int, direction: int
+        self, table_id: int, device_id: int, direction: int, hold: bool = False
     ) -> None:
         """Send a cover open/close/stop command.
 
-        ``direction`` — 0x00=Stop, 0x01=Open/Extend, 0x02=Close/Retract
+        ``direction`` — 0x00=Stop, 0x01=Open/Extend, 0x02=Close/Retract.
+        ``hold`` is set only by :meth:`async_cover_hold`; any other command
+        (a normal open/close, or stop) leaves hold mode.
         """
+        if not hold:
+            self._clear_cover_hold(self._cover_key_for(table_id, device_id))
         _LOGGER.debug("COVER async_cover device=0x%02X dir=0x%02X connected=%s", device_id, direction, self._connected)
         if self._is_can_ble:
             await self.async_can_cover(device_id, direction)

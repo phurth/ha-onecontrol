@@ -86,5 +86,21 @@
     "error": {
       "zone_min_not_below_max": "The lowest setpoint must be below the highest setpoint."
     }
+  },
+  "services": {
+    "hold_cover": {
+      "name": "Hold cover",
+      "description": "Moves an awning or slide only while this action keeps being called, like holding the panel button. Each call keeps it moving for the window; when the calls stop, it stops. Made for the \"Button held\" trigger repeating at an interval (Home Assistant 2026.12).",
+      "fields": {
+        "direction": {
+          "name": "Direction",
+          "description": "open (extend) or close (retract)."
+        },
+        "window": {
+          "name": "Window",
+          "description": "Seconds each call keeps the motor running (0.3-5). Repeat the call more often than this, e.g. every half window."
+        }
+      }
+    }
   }
 }

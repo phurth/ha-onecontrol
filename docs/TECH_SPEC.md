@@ -372,6 +372,30 @@ Added (2026-09-03) after a runaway awning event; reshaped (2026-10-04) to split
 travel time from the derived ceiling per multi-cover review feedback; travel
 clock and bounded failsafe (2026-10-25) after multi-cover rig testing.
 
+### Hold-to-run (`ha_onecontrol.hold_cover`)
+
+Entity action on covers (registered by the cover platform, so only when cover
+control is enabled): `direction` (open/close), `window` (0.3–5 s, default 1).
+`coordinator.async_cover_hold` keeps `_cover_hold_until[key]` (monotonic
+deadline) and `_cover_hold_direction[key]`:
+
+- First call (or a direction change): set the deadline and start the normal
+  repeater via `async_cover(..., hold=True)`. `_cover_hold_starting` marks the
+  start in progress (the CAN session can take ~3.5 s before the repeater
+  exists), so repeats arriving meanwhile only extend the deadline.
+- Repeats in the same direction while the repeater runs: only push the deadline.
+- Both repeaters check `_cover_hold_expired` each pass (phase 1 before each
+  attempt **and again right before the first COMMAND**, since session setup can
+  outlast a short tap; phase 2 before the travel check) and send a bounded STOP
+  labelled `hold-released`. Travel time and the derived ceiling still cap the run.
+- Any non-hold `async_cover` call (open/close/stop) and the repeater's own exit
+  leave hold mode (`_clear_cover_hold`).
+
+Designed for Home Assistant 2026.12's `button.held` trigger with
+`options.interval` (repeats while a physical button is held; HA caps repeats at
+30 s): the motor runs only while repeats arrive, like the panel's press-and-hold,
+and a lost `button.hold_ended` can't leave it running beyond `window`.
+
 ### Releasing sessions: the panel must get the device back
 
 A REMOTE_CONTROL session belongs to whoever opened it until it is explicitly

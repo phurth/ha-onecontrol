@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import voluptuous as vol
+
 from homeassistant.components.cover import (
     CoverDeviceClass,
     CoverEntity,
@@ -23,6 +25,7 @@ from homeassistant.components.cover import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -33,6 +36,13 @@ from .entity import DeviceEntityAdder, OneControlDeviceEntity
 from .protocol.events import CoverStatus
 
 _LOGGER = logging.getLogger(__name__)
+
+SERVICE_HOLD_COVER = "hold_cover"
+ATTR_DIRECTION = "direction"
+ATTR_WINDOW = "window"
+DEFAULT_HOLD_WINDOW_S = 1.0
+MIN_HOLD_WINDOW_S = 0.3
+MAX_HOLD_WINDOW_S = 5.0
 
 
 async def async_setup_entry(
@@ -61,6 +71,20 @@ async def async_setup_entry(
 
     coordinator.register_event_callback(_on_event)
     _sweep()
+
+    # Hold-to-run, e.g. from Home Assistant 2026.12's "Button held" trigger
+    # repeating while a physical button is held. Only registered when cover
+    # control is enabled (this platform is opt-in).
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        SERVICE_HOLD_COVER,
+        {
+            vol.Required(ATTR_DIRECTION): vol.In(["open", "close"]),
+            vol.Optional(ATTR_WINDOW, default=DEFAULT_HOLD_WINDOW_S): vol.All(
+                vol.Coerce(float), vol.Range(min=MIN_HOLD_WINDOW_S, max=MAX_HOLD_WINDOW_S)
+            ),
+        },
+        "async_hold_cover",
+    )
 
 
 class OneControlCover(OneControlDeviceEntity, CoordinatorEntity[OneControlCoordinator], CoverEntity):
@@ -172,6 +196,17 @@ class OneControlCover(OneControlDeviceEntity, CoordinatorEntity[OneControlCoordi
         self._oc_require_address()
         _LOGGER.debug("Cover stop key=%s table=%d device=0x%02X", self._key, self._table_id, self._device_id)
         await self.coordinator.async_cover(self._table_id, self._device_id, 0x00)
+
+    async def async_hold_cover(self, direction: str, window: float = DEFAULT_HOLD_WINDOW_S) -> None:
+        """Move only while this keeps being called, like holding the panel button.
+
+        Each call keeps the motor running for ``window`` seconds; when calls
+        stop (button released, or a repeat lost), the cover stops.
+        """
+        self._oc_require_address()
+        await self.coordinator.async_cover_hold(
+            self._table_id, self._device_id, 0x01 if direction == "open" else 0x02, window
+        )
 
     async def async_will_remove_from_hass(self) -> None:
         self._unsub()
