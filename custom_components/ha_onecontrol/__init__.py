@@ -9,6 +9,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS, EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import entity_registry as er
+from homeassistant.loader import async_get_integration
 
 from .const import (
     CONF_BLUETOOTH_PIN,
@@ -21,6 +22,7 @@ from .const import (
     DOMAIN,
 )
 from .ble_agent import async_get_bonded_adapter_macs, remove_bond
+from .card import async_register_cover_card
 from .coordinator import OneControlCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -224,6 +226,14 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Reload when options change so toggling cover control takes effect.
     entry.async_on_unload(entry.add_update_listener(_async_update_listener))
+
+    # The hold-to-run dashboard card is only useful with cover control on.
+    if "cover" in platforms:
+        try:
+            integration = await async_get_integration(hass, DOMAIN)
+            await async_register_cover_card(hass, str(integration.version))
+        except Exception:  # noqa: BLE001 - never block setup on the card
+            _LOGGER.exception("Could not register the awning/slide card")
 
     # Home Assistant does not unload entries on shutdown.  Close the coordinator
     # explicitly, otherwise the Bluetooth stack going down looks like a dropped

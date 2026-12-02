@@ -142,7 +142,7 @@ panel, that is the hardware layout rather than an integration fault.
 
 - **Tank Sensors** — Fresh, grey, black tank levels (%)
 
-- **Covers (awnings, slides)** — H-Bridge status (Opening/Closing/Stopped). Open/close/stop control is opt-in under **Configure**, with travel times per cover. Hold-to-run from a physical button: see below.
+- **Covers (awnings, slides)** — H-Bridge status (Opening/Closing/Stopped). Open/close/stop control is opt-in under **Configure**, with travel times per cover. Hold-to-run from the dashboard or a physical button: see below.
 
 - **Generator** — Start/stop control with status monitoring
 
@@ -156,11 +156,41 @@ panel, that is the hardware layout rather than an integration fault.
 
 - **DTC Fault Codes** — 1,934 diagnostic trouble codes with HA event firing for gas appliance faults
 
-## Hold-to-run with a physical button (Home Assistant 2026.12+)
+## Awning and slide card
 
-Awning and slide motors only run while their panel button is held. With Home Assistant 2026.12's **Button held** trigger, a physical button (for example a Zigbee remote through ZHA) can work the same way: the cover moves while you hold the button and stops when you let go.
+Awning and slide motors only run while their panel button is held. With cover control enabled, the integration adds a dashboard card that works the same way: **press and hold Extend or Retract to move, let go to stop.**
 
-Use the `ha_onecontrol.hold_cover` action (available when cover control is enabled). Each call keeps the cover moving for `window` seconds (default 1). The **Button held** trigger with an interval repeats the call while the button is down; when you let go, the calls stop and the cover stops within the window, even if the release itself is never reported.
+Add it from the dashboard card picker (**OneControl awning/slide**) or in YAML:
+
+```yaml
+type: custom:onecontrol-cover-card
+entity: cover.awning
+```
+
+| Option | Default | |
+|---|---|---|
+| `entity` | | The OneControl cover (required) |
+| `name` | entity name | |
+| `window` | `1.0` | Seconds each signal keeps the motor running (0.3–5) |
+| `interval` | `300` | Milliseconds between signals while held (kept to at most half the window) |
+| `hold_delay` | `0` | Milliseconds to hold before the cover starts moving, e.g. `1000` for slides |
+| `max_hold` | `30` | Seconds; the card stops after this even if the button is still held |
+| `extend_label` / `retract_label` | Extend / Retract | Button labels |
+
+How it stays safe:
+
+- **Release stops it:** letting go, a cancelled touch, the mouse leaving the button, the page being hidden or the window losing focus all stop the cover at once.
+- **Backstop if the release is lost:** while held, the card keeps telling the integration to keep moving (`ha_onecontrol.hold_cover`), and each signal only lasts `window` seconds. If the signals stop for any other reason, such as the phone sleeping or the connection dropping, the cover stops on its own within the window.
+- **No accidental full runs:** there's no tap-to-open. The Stop button stops the cover at any time.
+- **Limits still apply:** the configured travel time and safety limits cap every run.
+
+The card ships with the integration and is only added when cover control is enabled. It needs no extra installation.
+
+## Hold-to-run from automations and physical buttons
+
+The card uses the `ha_onecontrol.hold_cover` action, which works anywhere: each call keeps the cover moving for `window` seconds (default 1), and the cover stops when the calls stop.
+
+**Physical buttons (Home Assistant 2026.12 or newer):** 2026.12's **Button held** trigger repeats at an interval while a physical button is held, for example a Zigbee remote through ZHA. Point it at `hold_cover`:
 
 ```yaml
 alias: Awning out while the remote button is held
@@ -185,7 +215,6 @@ actions:
 - For an instant stop on release, add a second automation: **Button hold ended** → `cover.stop_cover`. It's optional, because the window stops the cover anyway.
 - The button must report both the start and the end of a hold for **Button held** to repeat (most ZHA remotes do).
 - Home Assistant stops repeating after 30 seconds of holding. A slide that takes longer needs a normal open/close, which runs for its configured travel time.
-- The configured travel time and safety limits still apply.
 
 ## Screenshots
 Gateway Device

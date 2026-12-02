@@ -396,6 +396,22 @@ Designed for Home Assistant 2026.12's `button.held` trigger with
 30 s): the motor runs only while repeats arrive, like the panel's press-and-hold,
 and a lost `button.hold_ended` can't leave it running beyond `window`.
 
+### Awning/slide dashboard card (`frontend/onecontrol-cover-card.js`)
+
+Plain JS custom element (no build step, no dependencies), served by `card.py` from
+`/ha_onecontrol/onecontrol-cover-card.js` (`StaticPathConfig`) and added with
+`frontend.add_extra_js_url(...?v=<integration version>)`. Registered once per run, from
+`async_setup_entry`, only when an entry has cover control enabled; manifest depends on
+`http` and `frontend`. While Extend/Retract is held (pointerdown; `touch-action: none`)
+it calls `hold_cover` at once and every `interval` ms; pointerup / pointercancel /
+pointerleave / lostpointercapture, `visibilitychange` (hidden), window `blur`, button
+blur, key up, or `max_hold` release it and send `cover.stop_cover`. Optional
+`hold_delay` before motion; no tap action (button-card's `tap_action` default `toggle`
+would fully open a cover). Buttons are disabled when the entity is unavailable or
+`ha_onecontrol.hold_cover` is missing (cover control off). Tests:
+`tests/test_cover_card_browser.py` (headless Chromium, skipped without Playwright) and
+`tests/test_cover_card_registration.py`.
+
 ### Releasing sessions: the panel must get the device back
 
 A REMOTE_CONTROL session belongs to whoever opened it until it is explicitly
