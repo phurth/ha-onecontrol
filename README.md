@@ -160,7 +160,7 @@ panel, that is the hardware layout rather than an integration fault.
 
 Awning and slide motors only run while their panel button is held. With cover control enabled, the integration adds a dashboard card that works the same way: **press and hold Extend or Retract to move, let go to stop.**
 
-Add it from the dashboard card picker (**OneControl awning/slide**) or in YAML:
+Add it from the dashboard card picker (**OneControl Cover (awning/slide)**; search "OneControl" or "cover") or in YAML:
 
 ```yaml
 type: custom:onecontrol-cover-card

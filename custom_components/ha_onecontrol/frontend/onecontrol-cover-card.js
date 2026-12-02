@@ -27,7 +27,7 @@
  */
 
 const CARD_TYPE = "onecontrol-cover-card";
-const CARD_VERSION = "0.1.0";
+const CARD_VERSION = "0.1.1";
 
 const DEFAULTS = {
   window: 1.0,
@@ -278,8 +278,8 @@ if (!customElements.get(CARD_TYPE)) {
   window.customCards = window.customCards || [];
   window.customCards.push({
     type: CARD_TYPE,
-    name: "OneControl awning/slide",
-    description: "Press and hold to extend or retract an awning or slide; release to stop.",
+    name: "OneControl Cover (awning/slide)",
+    description: "Hold-to-run cover card for OneControl awnings and slides: press and hold to extend or retract, release to stop.",
     preview: false,
     documentationURL: "https://github.com/phurth/ha-onecontrol#awning-and-slide-card",
   });
