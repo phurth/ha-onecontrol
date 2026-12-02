@@ -144,6 +144,21 @@ def test_stop_button(page) -> None:
     assert calls[-1]["svc"] == "cover.stop_cover"
 
 
+def test_show_stop_false_hides_stop(page) -> None:
+    page.evaluate("mount({entity: 'cover.awning', show_stop: false})")
+    assert page.evaluate("btn('button.stop')") is None
+    assert page.evaluate("btn('.row').classList.contains('no-stop')")
+    page.evaluate("down('button[data-direction=close]')")
+    page.wait_for_timeout(100)
+    page.evaluate("up('button[data-direction=close]')")
+    page.wait_for_timeout(100)
+    svcs = [c["svc"] for c in _calls(page)]
+    assert svcs[0] == "ha_onecontrol.hold_cover"
+    assert svcs[-1] == "cover.stop_cover"
+    page.evaluate("mount({entity: 'cover.awning'})")
+    assert page.evaluate("btn('button.stop')") is not None
+
+
 def test_failed_call_stops_repeating(page) -> None:
     page.evaluate("mount({entity: 'cover.awning', interval: 200}, {fail: true})")
     page.evaluate("down('button[data-direction=open]')")

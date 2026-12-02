@@ -24,10 +24,11 @@
  *   hold_delay: 0                   (ms to hold before the cover starts moving, e.g. 1000 for slides)
  *   max_hold: 30                    (seconds; stops after this even if still held)
  *   extend_label / retract_label    (optional button labels)
+ *   show_stop: true                 (false hides the Stop button)
  */
 
 const CARD_TYPE = "onecontrol-cover-card";
-const CARD_VERSION = "0.1.1";
+const CARD_VERSION = "0.1.2";
 
 const DEFAULTS = {
   window: 1.0,
@@ -36,6 +37,7 @@ const DEFAULTS = {
   max_hold: 30,
   extend_label: "Extend",
   retract_label: "Retract",
+  show_stop: true,
 };
 
 const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
@@ -66,6 +68,7 @@ class OneControlCoverCard extends HTMLElement {
     merged.interval = clamp(Number(merged.interval) || DEFAULTS.interval, 100, merged.window * 500);
     merged.hold_delay = clamp(Number(merged.hold_delay) || 0, 0, 5000);
     merged.max_hold = clamp(Number(merged.max_hold) || DEFAULTS.max_hold, 1, 120);
+    merged.show_stop = merged.show_stop !== false;
     this._release("reconfigured");
     this._config = merged;
     this._build();
@@ -100,6 +103,7 @@ class OneControlCoverCard extends HTMLElement {
         { name: "interval", selector: { number: { min: 100, max: 2500, step: 50, mode: "box", unit_of_measurement: "ms" } } },
         { name: "hold_delay", selector: { number: { min: 0, max: 5000, step: 100, mode: "box", unit_of_measurement: "ms" } } },
         { name: "max_hold", selector: { number: { min: 1, max: 120, step: 1, mode: "box", unit_of_measurement: "s" } } },
+        { name: "show_stop", default: true, selector: { boolean: {} } },
       ],
     };
   }
@@ -126,6 +130,7 @@ class OneControlCoverCard extends HTMLElement {
         .name { font-size: 1.1em; font-weight: 500; }
         .state { color: var(--secondary-text-color); font-size: 0.9em; }
         .row { display: grid; grid-template-columns: 1fr auto 1fr; gap: 8px; }
+        .row.no-stop { grid-template-columns: 1fr 1fr; }
         button {
           font: inherit; border: none; border-radius: 12px; padding: 18px 8px;
           background: var(--secondary-background-color, #e0e0e0); color: var(--primary-text-color);
@@ -143,11 +148,11 @@ class OneControlCoverCard extends HTMLElement {
       </style>
       <ha-card>
         <div class="head"><span class="name"></span><span class="state"></span></div>
-        <div class="row">
+        <div class="row${c.show_stop ? "" : " no-stop"}">
           <button class="dir" data-direction="open" aria-label="${c.extend_label}">
             <ha-icon icon="mdi:arrow-expand-horizontal"></ha-icon><span>${c.extend_label}</span>
           </button>
-          <button class="stop" aria-label="Stop"><ha-icon icon="mdi:stop"></ha-icon><span>Stop</span></button>
+          ${c.show_stop ? '<button class="stop" aria-label="Stop"><ha-icon icon="mdi:stop"></ha-icon><span>Stop</span></button>' : ""}
           <button class="dir" data-direction="close" aria-label="${c.retract_label}">
             <ha-icon icon="mdi:arrow-collapse-horizontal"></ha-icon><span>${c.retract_label}</span>
           </button>
@@ -178,7 +183,7 @@ class OneControlCoverCard extends HTMLElement {
       });
       button.addEventListener("blur", () => this._release("button lost focus"));
     }
-    this.shadowRoot.querySelector("button.stop").addEventListener("click", () => {
+    this.shadowRoot.querySelector("button.stop")?.addEventListener("click", () => {
       this._release("stop pressed", false);
       this._call("cover", "stop_cover");
     });

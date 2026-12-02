@@ -176,6 +176,7 @@ entity: cover.awning
 | `hold_delay` | `0` | Milliseconds to hold before the cover starts moving, e.g. `1000` for slides |
 | `max_hold` | `30` | Seconds; the card stops after this even if the button is still held |
 | `extend_label` / `retract_label` | Extend / Retract | Button labels |
+| `show_stop` | `true` | `false` hides the Stop button. Releasing Extend/Retract already stops the card's own moves; Stop also stops a run started elsewhere (another card, the more-info dialog, an automation) |
 
 How it stays safe:
 
