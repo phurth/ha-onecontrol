@@ -1,5 +1,42 @@
 # OneControl HACS Integration — Technical Specification
 
+## Contents
+
+- [1. Purpose and Scope](#1-purpose-and-scope)
+- [2. Integration Snapshot](#2-integration-snapshot)
+- [3. Configuration and Entry Setup](#3-configuration-and-entry-setup)
+- [4. Runtime Lifecycle](#4-runtime-lifecycle)
+- [5. Protocol and Transport Model](#5-protocol-and-transport-model)
+  - [5.1 Authentication/session flow](#51-authenticationsession-flow)
+  - [5.2 Frame handling](#52-frame-handling)
+  - [5.2.1 Lippert manufacturer advertisement parsing](#521-lippert-manufacturer-advertisement-parsing)
+  - [5.2.2 Unity X180T gateway model](#522-unity-x180t-gateway-model)
+  - [5.3 Identity model](#53-identity-model)
+  - [5.4 BLE adapter source pinning](#54-ble-adapter-source-pinning)
+  - [5.5 RGB light protocol](#55-rgb-light-protocol)
+- [6. State and Entity Model](#6-state-and-entity-model)
+- [7. Command and Control Surface](#7-command-and-control-surface)
+- [8. Reliability and Recovery](#8-reliability-and-recovery)
+- [9. Diagnostics and Observability](#9-diagnostics-and-observability)
+- [10. Security and Safety Notes](#10-security-and-safety-notes)
+- [10.1 Cover Control and Movement Safety](#101-cover-control-and-movement-safety)
+  - [REMOTE_CONTROL session heartbeat](#remote_control-session-heartbeat)
+  - [Travel time + derived safety ceiling](#travel-time--derived-safety-ceiling)
+  - [When the travel clock starts](#when-the-travel-clock-starts)
+  - [Failsafe STOP is itself bounded](#failsafe-stop-is-itself-bounded)
+  - [Hold-to-run (ha_onecontrol.hold_cover)](#hold-to-run-ha_onecontrolhold_cover)
+  - [Awning/slide dashboard card (frontend/onecontrol-cover-card.js)](#awningslide-dashboard-card-frontendonecontrol-cover-cardjs)
+  - [Releasing sessions: the panel must get the device back](#releasing-sessions-the-panel-must-get-the-device-back)
+- [11. Evolution Notes (Commit History)](#11-evolution-notes-commit-history)
+- [12. Known Constraints](#12-known-constraints)
+- [13. Extension Guidelines](#13-extension-guidelines)
+- [14. APK Parity Analysis (June 2025)](#14-apk-parity-analysis-june-2025)
+  - [14.1 Implemented (this analysis)](#141-implemented-this-analysis)
+  - [14.2 APK Features Present in HA (Verified)](#142-apk-features-present-in-ha-verified)
+  - [14.3 APK Features NOT in HA](#143-apk-features-not-in-ha)
+  - [14.4 Device Categories from APK](#144-device-categories-from-apk)
+  - [14.5 HVAC Capability Byte Verification](#145-hvac-capability-byte-verification)
+
 ## 1. Purpose and Scope
 
 `ha_onecontrol` is a Home Assistant BLE integration for Lippert/LCI OneControl gateways. It provides native entity discovery and control for relays, lights, HVAC zones, covers, tanks, generator telemetry, and diagnostics.

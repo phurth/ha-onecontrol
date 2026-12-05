@@ -4,6 +4,29 @@ Home Assistant HACS integration for OneControl BLE gateways (Lippert/LCI).
 
 Connects directly to OneControl BLE gateways via the HA Bluetooth stack, authenticates using the TEA protocol, and creates native HA entities for RV device monitoring and control.
 > **Disclaimer:** This is an independent community integration and is not affiliated with, endorsed by, or supported by Lippert Components or any of its affiliates. Use it at your own risk.
+
+## Contents
+
+- [Installation](#installation)
+  - [HACS (recommended)](#hacs-recommended)
+  - [Manual](#manual)
+- [Configuration](#configuration)
+  - [Push-to-Pair gateways (newer)](#push-to-pair-gateways-newer)
+  - [PIN-based gateways](#pin-based-gateways)
+- [PIN Gateway Requirements](#pin-gateway-requirements)
+  - [Direct USB Bluetooth adapter (supported)](#direct-usb-bluetooth-adapter-supported)
+  - [More than one Bluetooth adapter or proxy](#more-than-one-bluetooth-adapter-or-proxy)
+  - [ESPHome Bluetooth Proxy (not supported for PIN gateways)](#esphome-bluetooth-proxy-not-supported-for-pin-gateways)
+  - [Experimental: pre-bond the ESP32 to the gateway](#experimental-pre-bond-the-esp32-to-the-gateway)
+- [Confirmed gateways](#confirmed-gateways)
+  - [What will not appear](#what-will-not-appear)
+- [Supported Devices](#supported-devices)
+- [Cover control](#cover-control)
+- [Awning and slide card](#awning-and-slide-card)
+- [Hold-to-run from automations and physical buttons](#hold-to-run-from-automations-and-physical-buttons)
+- [Screenshots](#screenshots)
+- [License](#license)
+
 ## Installation
 
 ### HACS (recommended)
