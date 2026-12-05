@@ -264,3 +264,60 @@ def test_button_registered_in_picker(page) -> None:
     assert "onecontrol-cover-card" in types and "onecontrol-cover-button" in types
     names = page.evaluate("window.customCards.filter(c => c.type.startsWith('onecontrol')).map(c => c.name)")
     assert all("Cover" in n for n in names)
+
+
+# ── Tile card feature ───────────────────────────────────────────────────
+
+FEATURE_HARNESS = """
+window.mountFeature = (config, opts = {}) => {
+  document.body.innerHTML = "";
+  const f = document.createElement("onecontrol-hold-controls");
+  f.setConfig({type: "custom:onecontrol-hold-controls", ...config});
+  f.hass = makeHass(opts);
+  if (opts.legacy) f.stateObj = f._hass.states["cover.awning"];
+  else f.context = {entity_id: "cover.awning"};
+  document.body.appendChild(f);
+  window.feature = f;
+  window.calls.length = 0;
+};
+window.fbtn = (sel) => feature.shadowRoot.querySelector('onecontrol-cover-card').shadowRoot.querySelector(sel);
+"""
+
+
+def test_feature_registered_and_supported(page) -> None:
+    page.add_script_tag(content=FEATURE_HARNESS)
+    entry = page.evaluate("(() => { const e = window.customCardFeatures.find(f => f.type === 'onecontrol-hold-controls'); return {name: e.name, configurable: e.configurable}; })()")
+    assert entry == {"name": "OneControl hold-to-run controls", "configurable": False}
+    supported = page.evaluate("""(() => {
+      const f = window.customCardFeatures.find(f => f.type === 'onecontrol-hold-controls').supported;
+      const hass = makeHass();
+      const other = {entity_id: 'cover.garage', attributes: {}};
+      return [f(hass, {entity_id: 'cover.awning'}), f(hass.states['cover.awning']),
+              f({states: {'cover.garage': other}}, {entity_id: 'cover.garage'}), f(other)];
+    })()""")
+    assert supported == [True, True, False, False]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_feature_holds_and_releases(page, legacy: bool) -> None:
+    page.add_script_tag(content=FEATURE_HARNESS)
+    page.evaluate(f"mountFeature({{interval: 200}}, {{legacy: {str(legacy).lower()}}})")
+    ctrl = "feature.shadowRoot.querySelector('onecontrol-cover-card')"
+    assert page.evaluate(f"{ctrl}.hasAttribute('feature')")
+    assert page.evaluate("getComputedStyle(fbtn('.hint')).display") == "none"
+    assert page.evaluate("getComputedStyle(fbtn('.head')).display") == "none"
+    page.evaluate("fbtn('button[data-direction=open]').dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', button: 0, bubbles: true}))")
+    page.wait_for_timeout(500)
+    page.evaluate("fbtn('button[data-direction=open]').dispatchEvent(new PointerEvent('pointerup', {bubbles: true}))")
+    page.wait_for_timeout(100)
+    calls = _calls(page)
+    holds = [c for c in calls if c["svc"] == "ha_onecontrol.hold_cover"]
+    assert len(holds) >= 2 and all(c["target"] == {"entity_id": "cover.awning"} for c in holds)
+    assert calls[-1]["svc"] == "cover.stop_cover"
+
+
+def test_feature_options_pass_through(page) -> None:
+    page.add_script_tag(content=FEATURE_HARNESS)
+    page.evaluate("mountFeature({show_stop: false, extend_label: 'Out'})")
+    assert page.evaluate("fbtn('button.stop')") is None
+    assert page.evaluate("fbtn('button[data-direction=open]').textContent.trim()") == "Out"

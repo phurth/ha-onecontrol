@@ -191,6 +191,19 @@ entity: cover.awning
 It takes the options above, plus `icon`. (Home Assistant's own more-info dialog for a cover can't show
 hold-to-run controls, so the button uses its own pop-up.)
 
+**Tile card feature.** To keep Home Assistant's standard Tile card, add the hold controls to it as a feature:
+**Add feature → OneControl hold-to-run controls** in the Tile card editor, or in YAML:
+
+```yaml
+type: tile
+entity: cover.awning
+features:
+  - type: custom:onecontrol-hold-controls
+```
+
+The feature shows Extend / Stop / Retract in a row under the tile (tapping the tile still opens the standard
+more-info dialog). Its options (`window`, `max_hold`, `show_stop`, labels…) are set in YAML.
+
 How it stays safe:
 
 - **Release stops it:** letting go, a cancelled touch, the mouse leaving the button, the page being hidden or the window losing focus all stop the cover at once.

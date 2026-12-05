@@ -33,5 +33,5 @@
     "bleak-retry-connector>=3.1.0",
     "ha-ble-pinning>=0.1.0,<1"
   ],
-  "version": "1.0.62b6"
+  "version": "1.0.62b7"
 }

@@ -27,12 +27,14 @@
  *   show_stop: true                 (false hides the Stop button)
  *
  * A second card, custom:onecontrol-cover-button, is a compact button for the
- * same cover: tap it and these controls open in a pop-up.
+ * same cover: tap it and these controls open in a pop-up. The same controls are
+ * also a Tile card feature (custom:onecontrol-hold-controls).
  */
 
 const CARD_TYPE = "onecontrol-cover-card";
 const CARD_VERSION = "0.2.0";
 const BUTTON_TYPE = "onecontrol-cover-button";
+const FEATURE_TYPE = "onecontrol-hold-controls";
 
 const DEFAULTS = {
   window: 1.0,
@@ -74,6 +76,7 @@ class OneControlCoverCard extends HTMLElement {
     merged.max_hold = clamp(Number(merged.max_hold) || DEFAULTS.max_hold, 1, 120);
     merged.show_stop = merged.show_stop !== false;
     merged.embedded = merged.embedded === true; // inside the button's pop-up: no frame or title
+    merged.feature = merged.feature === true; // a Tile card feature row: compact, no frame or hint
     this._release("reconfigured");
     this._config = merged;
     this._build();
@@ -128,7 +131,8 @@ class OneControlCoverCard extends HTMLElement {
 
   _build() {
     const c = this._config;
-    this.toggleAttribute("embedded", c.embedded);
+    this.toggleAttribute("embedded", c.embedded || c.feature);
+    this.toggleAttribute("feature", c.feature);
     this.shadowRoot.innerHTML = `
       <style>
         ha-card { padding: 12px 16px 16px; }
@@ -155,6 +159,18 @@ class OneControlCoverCard extends HTMLElement {
           --ha-card-border-width: 0; --ha-card-box-shadow: none; --ha-card-background: transparent;
         }
         :host([embedded]) .head { display: none; }
+        :host([feature]) .hint { display: none; }
+        :host([feature]) .error { margin-top: 4px; }
+        :host([feature]) .row { gap: 8px; }
+        :host([feature]) button {
+          flex-direction: row; justify-content: center; gap: 6px; padding: 0 8px;
+          min-height: var(--feature-height, 42px); height: var(--feature-height, 42px);
+          border-radius: var(--feature-border-radius, 12px); font-size: 0.9em;
+        }
+        :host([feature]) button.dir { min-height: var(--feature-height, 42px); }
+        :host([feature]) button.stop { padding: 0 12px; }
+        :host([feature]) button.stop span { display: none; }
+        :host([feature]) ha-icon { --mdc-icon-size: 20px; }
         ha-icon { --mdc-icon-size: 28px; }
       </style>
       <ha-card>
@@ -495,6 +511,97 @@ class OneControlCoverButton extends HTMLElement {
   }
 }
 
+/**
+ * Tile card feature: hold-to-run Extend / Stop / Retract in a row under Home
+ * Assistant's standard Tile card. The entity comes from the tile. Takes the
+ * hold options of onecontrol-cover-card (window, interval, hold_delay,
+ * max_hold, show_stop, extend_label, retract_label) in YAML.
+ *
+ *   type: tile
+ *   entity: cover.awning
+ *   features:
+ *     - type: custom:onecontrol-hold-controls
+ */
+class OneControlHoldControlsFeature extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._config = {};
+    this._hass = null;
+    this._context = null;
+    this._stateObj = null;
+    this._controls = null;
+    this._entity = null;
+  }
+
+  static getStubConfig() {
+    return { type: `custom:${FEATURE_TYPE}` };
+  }
+
+  setConfig(config) {
+    if (!config) throw new Error("Invalid configuration");
+    this._config = { ...config };
+    this._entity = null; // rebuild with the new options
+    this._render();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._render();
+  }
+
+  // Newer Home Assistant passes the tile's entity in `context`, older in `stateObj`.
+  set context(context) {
+    this._context = context;
+    this._render();
+  }
+
+  set stateObj(stateObj) {
+    this._stateObj = stateObj;
+    this._render();
+  }
+
+  _entityId() {
+    return this._context?.entity_id || this._stateObj?.entity_id || null;
+  }
+
+  _render() {
+    const entityId = this._entityId();
+    if (!entityId || !entityId.startsWith("cover.")) {
+      this._controls?.remove();
+      this._controls = null;
+      this._entity = null;
+      return;
+    }
+    if (this._entity !== entityId || !this._controls) {
+      this._controls?.remove();
+      const { type: _t, ...holdConfig } = this._config;
+      const controls = document.createElement(CARD_TYPE);
+      controls.setConfig({ ...holdConfig, entity: entityId, feature: true });
+      this.shadowRoot.innerHTML = "<style>:host { display: block; padding: 0 12px 12px; }</style>";
+      this.shadowRoot.appendChild(controls);
+      this._controls = controls;
+      this._entity = entityId;
+    }
+    if (this._hass) this._controls.hass = this._hass;
+  }
+}
+
+function oneControlCoverSupported(hassOrStateObj, context) {
+  // Newer Home Assistant: supported(hass, context); older: supported(stateObj).
+  const stateObj = context?.entity_id
+    ? hassOrStateObj?.states?.[context.entity_id]
+    : hassOrStateObj;
+  return Boolean(
+    stateObj &&
+      typeof stateObj.entity_id === "string" &&
+      stateObj.entity_id.startsWith("cover.") &&
+      stateObj.attributes &&
+      "table_id" in stateObj.attributes &&
+      "raw_status" in stateObj.attributes,
+  );
+}
+
 if (!customElements.get(CARD_TYPE)) {
   customElements.define(CARD_TYPE, OneControlCoverCard);
   window.customCards = window.customCards || [];
@@ -517,5 +624,16 @@ if (!customElements.get(BUTTON_TYPE)) {
     description: "Compact cover button for OneControl awnings and slides: tap it for hold-to-run Extend/Retract controls in a pop-up.",
     preview: false,
     documentationURL: "https://github.com/phurth/ha-onecontrol#awning-and-slide-card",
+  });
+}
+
+if (!customElements.get(FEATURE_TYPE)) {
+  customElements.define(FEATURE_TYPE, OneControlHoldControlsFeature);
+  window.customCardFeatures = window.customCardFeatures || [];
+  window.customCardFeatures.push({
+    type: FEATURE_TYPE,
+    name: "OneControl hold-to-run controls",
+    supported: oneControlCoverSupported,
+    configurable: false,
   });
 }
