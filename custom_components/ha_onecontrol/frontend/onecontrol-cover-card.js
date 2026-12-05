@@ -25,10 +25,14 @@
  *   max_hold: 30                    (seconds; stops after this even if still held)
  *   extend_label / retract_label    (optional button labels)
  *   show_stop: true                 (false hides the Stop button)
+ *
+ * A second card, custom:onecontrol-cover-button, is a compact button for the
+ * same cover: tap it and these controls open in a pop-up.
  */
 
 const CARD_TYPE = "onecontrol-cover-card";
-const CARD_VERSION = "0.1.2";
+const CARD_VERSION = "0.2.0";
+const BUTTON_TYPE = "onecontrol-cover-button";
 
 const DEFAULTS = {
   window: 1.0,
@@ -69,6 +73,7 @@ class OneControlCoverCard extends HTMLElement {
     merged.hold_delay = clamp(Number(merged.hold_delay) || 0, 0, 5000);
     merged.max_hold = clamp(Number(merged.max_hold) || DEFAULTS.max_hold, 1, 120);
     merged.show_stop = merged.show_stop !== false;
+    merged.embedded = merged.embedded === true; // inside the button's pop-up: no frame or title
     this._release("reconfigured");
     this._config = merged;
     this._build();
@@ -123,6 +128,7 @@ class OneControlCoverCard extends HTMLElement {
 
   _build() {
     const c = this._config;
+    this.toggleAttribute("embedded", c.embedded);
     this.shadowRoot.innerHTML = `
       <style>
         ha-card { padding: 12px 16px 16px; }
@@ -144,6 +150,11 @@ class OneControlCoverCard extends HTMLElement {
         button:disabled { opacity: 0.4; cursor: default; }
         .hint { margin-top: 10px; font-size: 0.85em; color: var(--secondary-text-color); }
         .error { margin-top: 10px; font-size: 0.85em; color: var(--error-color, #db4437); }
+        :host([embedded]) ha-card {
+          padding: 0; box-shadow: none; border: none; background: none;
+          --ha-card-border-width: 0; --ha-card-box-shadow: none; --ha-card-background: transparent;
+        }
+        :host([embedded]) .head { display: none; }
         ha-icon { --mdc-icon-size: 28px; }
       </style>
       <ha-card>
@@ -278,6 +289,212 @@ class OneControlCoverCard extends HTMLElement {
   }
 }
 
+/**
+ * Compact cover button: icon, name and state. Tap it to open the hold-to-run
+ * controls in a pop-up (an embedded onecontrol-cover-card), so the dashboard
+ * stays clean. Closing the pop-up in any way releases a hold in progress.
+ *
+ * Config: entity (required), name, icon, plus the hold options of
+ * onecontrol-cover-card (window, interval, hold_delay, max_hold, show_stop,
+ * extend_label, retract_label), passed to the controls in the pop-up.
+ */
+class OneControlCoverButton extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" });
+    this._hass = null;
+    this._config = null;
+    this._popup = null; // { overlay, controls, onKey }
+  }
+
+  setConfig(config) {
+    if (!config || typeof config.entity !== "string" || !config.entity.startsWith("cover.")) {
+      throw new Error("Set 'entity' to a OneControl cover, e.g. cover.awning");
+    }
+    this._config = { ...config };
+    this._closePopup();
+    this._build();
+  }
+
+  set hass(hass) {
+    this._hass = hass;
+    this._update();
+    if (this._popup) this._popup.controls.hass = hass;
+  }
+
+  getCardSize() {
+    return 1;
+  }
+
+  static getStubConfig(hass) {
+    return OneControlCoverCard.getStubConfig(hass);
+  }
+
+  static getConfigForm() {
+    const base = OneControlCoverCard.getConfigForm().schema;
+    return {
+      schema: [
+        base[0],
+        base[1],
+        { name: "icon", selector: { icon: {} } },
+        ...base.slice(2),
+      ],
+    };
+  }
+
+  disconnectedCallback() {
+    this._closePopup();
+  }
+
+  _icon(stateObj) {
+    if (this._config.icon) return this._config.icon;
+    if (stateObj?.attributes?.icon) return stateObj.attributes.icon;
+    const name = `${this._config.name || ""} ${stateObj?.attributes?.friendly_name || ""} ${this._config.entity}`.toLowerCase();
+    return name.includes("slide") ? "mdi:arrow-expand-horizontal" : "mdi:awning-outline";
+  }
+
+  _build() {
+    this.shadowRoot.innerHTML = `
+      <style>
+        ha-card { cursor: pointer; height: 100%; }
+        button.tile {
+          all: unset; box-sizing: border-box; width: 100%; height: 100%;
+          display: flex; align-items: center; gap: 12px; padding: 10px 12px; cursor: pointer;
+        }
+        button.tile:focus-visible { outline: 2px solid var(--primary-color); outline-offset: -2px; border-radius: var(--ha-card-border-radius, 12px); }
+        .icon {
+          flex: none; width: 40px; height: 40px; border-radius: 50%;
+          display: flex; align-items: center; justify-content: center;
+          background: rgba(var(--rgb-primary-color, 3, 169, 244), 0.15); color: var(--primary-color);
+        }
+        .moving .icon { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+        .unavailable .icon { background: var(--secondary-background-color); color: var(--disabled-text-color); }
+        .text { min-width: 0; display: flex; flex-direction: column; }
+        .name { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; color: var(--primary-text-color); }
+        .state { font-size: 0.85em; color: var(--secondary-text-color); }
+      </style>
+      <ha-card>
+        <button class="tile" aria-haspopup="dialog">
+          <span class="icon"><ha-icon></ha-icon></span>
+          <span class="text"><span class="name"></span><span class="state"></span></span>
+        </button>
+      </ha-card>`;
+    this.shadowRoot.querySelector("button.tile").addEventListener("click", () => this._openPopup());
+    this._update();
+  }
+
+  _texts() {
+    const stateObj = this._hass?.states?.[this._config.entity];
+    const name = this._config.name || stateObj?.attributes?.friendly_name || this._config.entity;
+    let state = "Unavailable";
+    if (stateObj && stateObj.state !== "unavailable") {
+      state = { opening: "Extending", closing: "Retracting" }[stateObj.state] || "Stopped";
+    }
+    return { stateObj, name, state };
+  }
+
+  _update() {
+    if (!this._config || !this.shadowRoot.querySelector(".name")) return;
+    const { stateObj, name, state } = this._texts();
+    this.shadowRoot.querySelector(".name").textContent = name;
+    this.shadowRoot.querySelector(".state").textContent = state;
+    this.shadowRoot.querySelector("ha-icon").setAttribute("icon", this._icon(stateObj));
+    const tile = this.shadowRoot.querySelector("button.tile");
+    tile.classList.toggle("moving", state === "Extending" || state === "Retracting");
+    tile.classList.toggle("unavailable", state === "Unavailable");
+    tile.setAttribute("aria-label", `${name}, ${state}`);
+    if (this._popup) {
+      this._popup.overlay.querySelector(".title").textContent = name;
+      this._popup.overlay.querySelector(".subtitle").textContent = state;
+    }
+  }
+
+  _openPopup() {
+    if (this._popup || !this._config) return;
+    const overlay = document.createElement("div");
+    overlay.className = "onecontrol-cover-popup";
+    overlay.setAttribute("role", "dialog");
+    overlay.setAttribute("aria-modal", "true");
+    overlay.innerHTML = `
+      <style>
+        .onecontrol-cover-popup {
+          position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center;
+          background: rgba(0, 0, 0, 0.5); padding: 16px; box-sizing: border-box;
+          font-family: var(--paper-font-body1_-_font-family, var(--ha-font-family-body, Roboto, sans-serif));
+        }
+        .onecontrol-cover-popup .dialog {
+          width: 100%; max-width: 440px; box-sizing: border-box; padding: 16px 20px 20px;
+          border-radius: var(--ha-dialog-border-radius, 24px);
+          background: var(--ha-dialog-surface-background, var(--card-background-color, #fff));
+          color: var(--primary-text-color); box-shadow: 0 8px 32px rgba(0, 0, 0, 0.35);
+        }
+        .onecontrol-cover-popup .dialog:focus { outline: none; }
+        .onecontrol-cover-popup header { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 16px; }
+        .onecontrol-cover-popup .heading { flex: 1; min-width: 0; }
+        .onecontrol-cover-popup .title { font-size: 1.25em; font-weight: 500; }
+        .onecontrol-cover-popup .subtitle { color: var(--secondary-text-color); font-size: 0.9em; }
+        .onecontrol-cover-popup button.close {
+          all: unset; cursor: pointer; width: 40px; height: 40px; border-radius: 50%;
+          display: flex; align-items: center; justify-content: center; color: var(--primary-text-color);
+        }
+        .onecontrol-cover-popup button.close:focus-visible { outline: 2px solid var(--primary-color); }
+        .onecontrol-cover-popup footer { margin-top: 16px; display: flex; justify-content: flex-end; }
+        .onecontrol-cover-popup button.more {
+          all: unset; cursor: pointer; color: var(--primary-color); font-weight: 500; padding: 6px 8px; border-radius: 8px;
+        }
+      </style>
+      <div class="dialog" tabindex="-1">
+        <header>
+          <div class="heading"><div class="title"></div><div class="subtitle"></div></div>
+          <button class="close" aria-label="Close"><ha-icon icon="mdi:close"></ha-icon></button>
+        </header>
+        <div class="controls"></div>
+        <footer><button class="more">More info</button></footer>
+      </div>`;
+
+    const controls = document.createElement(CARD_TYPE);
+    const { name: _n, icon: _i, type: _t, ...holdConfig } = this._config;
+    controls.setConfig({ ...holdConfig, embedded: true });
+    overlay.querySelector(".controls").appendChild(controls);
+
+    overlay.addEventListener("click", (ev) => {
+      if (ev.target === overlay) this._closePopup();
+    });
+    overlay.querySelector("button.close").addEventListener("click", () => this._closePopup());
+    overlay.querySelector("button.more").addEventListener("click", () => {
+      this._closePopup();
+      this.dispatchEvent(
+        new CustomEvent("hass-more-info", {
+          detail: { entityId: this._config.entity },
+          bubbles: true,
+          composed: true,
+        }),
+      );
+    });
+    const onKey = (ev) => {
+      if (ev.key === "Escape") this._closePopup();
+    };
+    document.addEventListener("keydown", onKey);
+
+    this._popup = { overlay, controls, onKey };
+    document.body.appendChild(overlay);
+    controls.hass = this._hass;
+    this._update();
+    overlay.querySelector(".dialog").focus();
+  }
+
+  _closePopup() {
+    const popup = this._popup;
+    if (!popup) return;
+    this._popup = null;
+    document.removeEventListener("keydown", popup.onKey);
+    // Removing the controls releases any hold in progress (sends STOP).
+    popup.overlay.remove();
+    this.dispatchEvent(new CustomEvent("onecontrol-popup-closed"));
+    this.shadowRoot.querySelector("button.tile")?.focus();
+  }
+}
+
 if (!customElements.get(CARD_TYPE)) {
   customElements.define(CARD_TYPE, OneControlCoverCard);
   window.customCards = window.customCards || [];
@@ -289,4 +506,16 @@ if (!customElements.get(CARD_TYPE)) {
     documentationURL: "https://github.com/phurth/ha-onecontrol#awning-and-slide-card",
   });
   console.info(`%c ONECONTROL-COVER-CARD %c ${CARD_VERSION} `, "color: white; background: #03a9f4", "");
+}
+
+if (!customElements.get(BUTTON_TYPE)) {
+  customElements.define(BUTTON_TYPE, OneControlCoverButton);
+  window.customCards = window.customCards || [];
+  window.customCards.push({
+    type: BUTTON_TYPE,
+    name: "OneControl Cover Button (awning/slide)",
+    description: "Compact cover button for OneControl awnings and slides: tap it for hold-to-run Extend/Retract controls in a pop-up.",
+    preview: false,
+    documentationURL: "https://github.com/phurth/ha-onecontrol#awning-and-slide-card",
+  });
 }

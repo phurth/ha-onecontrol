@@ -175,3 +175,92 @@ def test_config_validation(page) -> None:
     # The interval is kept within half the window.
     page.evaluate("mount({entity: 'cover.awning', window: 0.6, interval: 2000})")
     assert page.evaluate("card._config.interval") == 300
+
+
+# ── Compact button with pop-up ───────────────────────────────────────────
+
+BUTTON_HARNESS = """
+window.mountButton = (config, hassOpts) => {
+  document.querySelectorAll('.onecontrol-cover-popup').forEach((el) => el.remove());
+  document.body.innerHTML = "";
+  const b = document.createElement("onecontrol-cover-button");
+  b.setConfig(config);
+  b.hass = makeHass(hassOpts);
+  window.moreInfo = [];
+  if (!window.moreInfoListening) {
+    window.moreInfoListening = true;
+    document.addEventListener("hass-more-info", (e) => moreInfo.push(e.detail.entityId));
+  }
+  document.body.appendChild(b);
+  window.button = b;
+  window.calls.length = 0;
+};
+window.popup = () => document.querySelector('.onecontrol-cover-popup');
+window.inner = () => popup().querySelector('onecontrol-cover-card');
+window.pbtn = (sel) => inner().shadowRoot.querySelector(sel);
+"""
+
+
+def _button_page(page):
+    page.add_script_tag(content=BUTTON_HARNESS)
+
+
+def test_button_shows_state_and_opens_popup(page) -> None:
+    _button_page(page)
+    page.evaluate("mountButton({entity: 'cover.awning'}, {state: 'opening'})")
+    assert page.evaluate("button.shadowRoot.querySelector('.name').textContent") == "Awning"
+    assert page.evaluate("button.shadowRoot.querySelector('.state').textContent") == "Extending"
+    assert page.evaluate("popup()") is None
+    page.evaluate("button.shadowRoot.querySelector('button.tile').click()")
+    assert page.evaluate("!!popup()")
+    assert page.evaluate("popup().querySelector('.title').textContent") == "Awning"
+    # The controls in the pop-up are the embedded hold-to-run card.
+    assert page.evaluate("inner().hasAttribute('embedded')")
+    assert page.evaluate("getComputedStyle(inner().shadowRoot.querySelector('.head')).display") == "none"
+
+
+def test_popup_hold_and_release(page) -> None:
+    _button_page(page)
+    page.evaluate("mountButton({entity: 'cover.awning', interval: 200})")
+    page.evaluate("button.shadowRoot.querySelector('button.tile').click()")
+    page.evaluate("pbtn('button[data-direction=close]').dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', button: 0, bubbles: true}))")
+    page.wait_for_timeout(500)
+    page.evaluate("pbtn('button[data-direction=close]').dispatchEvent(new PointerEvent('pointerup', {bubbles: true}))")
+    page.wait_for_timeout(100)
+    svcs = [c["svc"] for c in _calls(page)]
+    assert svcs.count("ha_onecontrol.hold_cover") >= 2
+    assert svcs[-1] == "cover.stop_cover"
+    assert all(c["data"].get("direction", "close") == "close" for c in _calls(page) if c["svc"].endswith("hold_cover"))
+
+
+def test_closing_popup_mid_hold_stops(page) -> None:
+    _button_page(page)
+    for how in ("popup().querySelector('button.close').click()",
+                "document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape'}))",
+                "popup().dispatchEvent(new MouseEvent('click', {bubbles: true}))"):
+        page.evaluate("mountButton({entity: 'cover.awning', interval: 200})")
+        page.evaluate("button.shadowRoot.querySelector('button.tile').click()")
+        page.evaluate("pbtn('button[data-direction=open]').dispatchEvent(new PointerEvent('pointerdown', {pointerType: 'touch', button: 0, bubbles: true}))")
+        page.wait_for_timeout(300)
+        page.evaluate(how)
+        page.wait_for_timeout(400)
+        assert page.evaluate("popup()") is None, how
+        svcs = [c["svc"] for c in _calls(page)]
+        assert svcs[-1] == "cover.stop_cover", how
+        assert svcs.count("cover.stop_cover") == 1, how
+
+
+def test_more_info_link(page) -> None:
+    _button_page(page)
+    page.evaluate("mountButton({entity: 'cover.awning'})")
+    page.evaluate("button.shadowRoot.querySelector('button.tile').click()")
+    page.evaluate("popup().querySelector('button.more').click()")
+    assert page.evaluate("popup()") is None
+    assert page.evaluate("moreInfo") == ["cover.awning"]
+
+
+def test_button_registered_in_picker(page) -> None:
+    types = page.evaluate("window.customCards.map(c => c.type)")
+    assert "onecontrol-cover-card" in types and "onecontrol-cover-button" in types
+    names = page.evaluate("window.customCards.filter(c => c.type.startsWith('onecontrol')).map(c => c.name)")
+    assert all("Cover" in n for n in names)

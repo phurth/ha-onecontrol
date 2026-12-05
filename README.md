@@ -178,6 +178,19 @@ entity: cover.awning
 | `extend_label` / `retract_label` | Extend / Retract | Button labels |
 | `show_stop` | `true` | `false` hides the Stop button. Releasing Extend/Retract already stops the card's own moves; Stop also stops a run started elsewhere (another card, the more-info dialog, an automation) |
 
+**Compact button.** For a cleaner dashboard, use **OneControl Cover Button (awning/slide)** instead: a small
+button showing the cover's name and state. Tap it and the Extend / Stop / Retract hold controls open in a pop-up;
+closing the pop-up (✕, tapping outside it, Escape) releases a hold in progress. **More info** in the pop-up opens
+Home Assistant's standard dialog for the cover.
+
+```yaml
+type: custom:onecontrol-cover-button
+entity: cover.awning
+```
+
+It takes the options above, plus `icon`. (Home Assistant's own more-info dialog for a cover can't show
+hold-to-run controls, so the button uses its own pop-up.)
+
 How it stays safe:
 
 - **Release stops it:** letting go, a cancelled touch, the mouse leaving the button, the page being hidden or the window losing focus all stop the cover at once.
