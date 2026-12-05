@@ -1376,11 +1376,45 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         # If STOP requested, cancel any ongoing repeating task and send one STOP
         if direction & 0xFF == 0x00:
+            task = self._cover_command_tasks.get(cover_key)
+            run_session_open = (
+                task is not None
+                and not task.done()
+                and self._cover_link_ready()
+                and self._cover_session_ready(device_id)
+            )
             self._cancel_cover_task(cover_key)
             # Bump the generation as well: a repeater that outlives the cancel
             # (e.g. one parked in a shielded await) then exits instead of
             # resending a direction behind the STOP.
             self._cover_gen[cover_key] = self._cover_gen.get(cover_key, 0) + 1
+            if run_session_open:
+                # Stop a running cover on the session its run already holds.
+                # Opening a second session just for the STOP left that one open
+                # until the idle janitor closed it, and on V1 gateways the next
+                # press then got seed BUSY and fell back to the auto-session
+                # wrapper, which the device dropped (0x0F) moments later —
+                # a slow start and a ~1 s pause. This write is submitted before
+                # the cancelled repeater runs its finally, which then releases
+                # the session behind it.
+                frame = compose_ids_can_extended_wire_frame(
+                    message_type=0x82,
+                    source_address=self._gateway_can_address,
+                    target_address=device_id,
+                    message_data=0x00,
+                    payload=b"",
+                )
+                _LOGGER.info(
+                    "CAN BLE: cover STOP device=0x%02X on the running session frame=%s",
+                    device_id,
+                    frame.hex(),
+                )
+                try:
+                    self._note_rc_session_command(device_id)
+                    await self._write_can_frame(self._client, frame, label="cover STOP (user)")
+                except Exception as exc:
+                    _LOGGER.warning("CAN BLE: cover STOP failed: %s", exc)
+                return
             if self._client and self._connected and self._can_read_subscribed:
                 # Stop also requires an active REMOTE_CONTROL session before the
                 # motor controller accepts the frame.
@@ -1413,6 +1447,13 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     await self._write_can_frame(self._client, frame, label="cover COMMAND")
                 except BleakError as exc:
                     _LOGGER.warning("CAN BLE: cover STOP failed: %s", exc)
+                # Release this STOP-only session now rather than after the
+                # janitor's idle period, so a press right after a stop can open
+                # its own session without the device answering BUSY.
+                self.hass.async_create_background_task(
+                    self._async_close_remote_control_session(device_id, "cover stopped"),
+                    name=f"ha_onecontrol_rc_close_{device_id:02x}",
+                )
             else:
                 # Gateway disconnected: queue a single STOP so it is flushed when
                 # the gateway reconnects.

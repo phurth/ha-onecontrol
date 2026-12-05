@@ -390,6 +390,12 @@ deadline) and `_cover_hold_direction[key]`:
   labelled `hold-released`. A hold run ignores the travel time (a STOP at travel time
   followed by the next hold call would restart the motor through a new REMOTE_CONTROL
   session, pausing it ~1–2 s on V1); `COVER_HOLD_MAX_S` (120 s) replaces the derived ceiling.
+- **STOP and sessions (V1):** a STOP for a running cover is written on the session that run
+  already holds, and the run's teardown then releases it; a STOP with nothing running opens a
+  session, writes STOP and releases it at once. Leaving a STOP-only session open for the idle
+  janitor (2 s) made the next press get seed BUSY, fall back to the gateway's auto-session
+  wrapper and then lose it (termination 0x0F) when the explicit session opened: a slow start
+  and a ~1 s pause just after the motor started.
 - Any non-hold `async_cover` call (open/close/stop) and the repeater's own exit
   leave hold mode (`_clear_cover_hold`).
 

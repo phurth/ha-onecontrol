@@ -215,3 +215,46 @@ def test_cover_key_matches_the_repeaters() -> None:
     myrv = _HoldCoordinator.make(is_can=False)
     assert can._cover_key_for(5, DEVICE_ID) == COVER_KEY  # CAN: always table 0
     assert myrv._cover_key_for(5, DEVICE_ID) == "05:0c"
+
+
+def test_stop_while_running_uses_the_runs_session() -> None:
+    """User STOP mid-run: no second session; the run's session is released once."""
+
+    async def scenario() -> RepeaterHarness:
+        harness = RepeaterHarness(travel=10.0)
+        c = harness.coordinator
+        _hold(harness, 30.0)
+        task = asyncio.ensure_future(harness.run())
+        c._cover_command_tasks[COVER_KEY] = task
+        await asyncio.sleep(0.4)
+        calls_before = harness.session_setup_calls
+        await c.async_can_cover(DEVICE_ID, 0x00)
+        await asyncio.gather(task, return_exceptions=True)
+        await harness.settle()
+        harness.calls_after_stop = harness.session_setup_calls - calls_before  # type: ignore[attr-defined]
+        return harness
+
+    harness = asyncio.run(scenario())
+    assert harness.calls_after_stop == 0, "STOP opened another session"  # type: ignore[attr-defined]
+    assert [label for label, _ in harness.stops] == ["cover STOP (user)"]
+    assert harness.closed_sessions == [(DEVICE_ID, "cover movement finished")]
+    last_command = max(harness.commands)
+    assert last_command <= harness.stops[0][1], "a direction COMMAND went out after the STOP"
+
+
+def test_stop_with_nothing_running_releases_its_session() -> None:
+    async def scenario() -> RepeaterHarness:
+        harness = RepeaterHarness(travel=10.0, session_open=False)
+        c = harness.coordinator
+
+        async def _advertise(*_args: Any, **_kwargs: Any) -> None:
+            return None
+
+        c._advertise_can_local_host_identity = _advertise  # type: ignore[method-assign]
+        await c.async_can_cover(DEVICE_ID, 0x00)
+        await harness.settle()
+        return harness
+
+    harness = asyncio.run(scenario())
+    assert harness.session_setup_calls == 1
+    assert harness.closed_sessions == [(DEVICE_ID, "cover stopped")]
