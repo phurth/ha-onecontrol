@@ -62,16 +62,60 @@ def test_repeated_hold_calls_keep_it_running() -> None:
     assert 0.9 <= ran <= 1.6, f"ran {ran:.2f}s; expected ~1.1s (held 0.8s + 0.3s window)"
 
 
-def test_travel_time_still_caps_a_hold() -> None:
+def test_a_hold_outlasts_the_travel_time() -> None:
+    """Held past the travel time: keeps running (no stop/restart pause), stops on release."""
+
     async def scenario() -> RepeaterHarness:
         harness = RepeaterHarness(travel=0.3)
-        _hold(harness, 5.0)
+        _hold(harness, 0.3)
+
+        async def keep_holding() -> None:
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:
+                harness.coordinator._cover_hold_until[COVER_KEY] = time.monotonic() + 0.3
+                await asyncio.sleep(0.1)
+
+        await asyncio.wait_for(asyncio.gather(harness.run(), keep_holding()), timeout=5)
+        await harness.settle()
+        return harness
+
+    harness = asyncio.run(scenario())
+    assert [label for label, _ in harness.stops] == ["cover STOP (hold-released)"]
+    ran = harness.stops[0][1] - harness.commands[0]
+    assert ran >= 1.0, f"stopped after {ran:.2f}s, inside the hold (travel time 0.3s)"
+
+
+def test_hold_cap_still_stops_a_hold(monkeypatch) -> None:
+    from custom_components.ha_onecontrol import coordinator as coordinator_module
+
+    monkeypatch.setattr(coordinator_module, "COVER_HOLD_MAX_S", 0.4)
+
+    async def scenario() -> RepeaterHarness:
+        harness = RepeaterHarness(travel=10.0)
+        _hold(harness, 30.0)
         await asyncio.wait_for(harness.run(), timeout=5)
         await harness.settle()
         return harness
 
     harness = asyncio.run(scenario())
-    assert [label for label, _ in harness.stops] == ["cover STOP (travel-complete)"]
+    assert [label for label, _ in harness.stops] == ["cover STOP (safety-ceiling)"]
+
+
+def test_cleared_hold_mode_stops() -> None:
+    async def scenario() -> RepeaterHarness:
+        harness = RepeaterHarness(travel=10.0)
+        _hold(harness, 30.0)
+
+        async def clear_soon() -> None:
+            await asyncio.sleep(0.4)
+            harness.coordinator._cover_hold_until.clear()
+
+        await asyncio.wait_for(asyncio.gather(harness.run(), clear_soon()), timeout=5)
+        await harness.settle()
+        return harness
+
+    harness = asyncio.run(scenario())
+    assert [label for label, _ in harness.stops] == ["cover STOP (hold-released)"]
 
 
 def test_hold_released_before_the_motor_started() -> None:

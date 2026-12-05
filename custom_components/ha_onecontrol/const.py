@@ -218,6 +218,9 @@ DEFAULT_COVER_SAFETY_TIMEOUT = 6.0
 COVER_CEILING_MIN_PAD_S = 2.0
 COVER_CEILING_MAX_PAD_S = 5.0
 COVER_CEILING_CAP_S = 90.0
+# Hold-to-run moves (ha_onecontrol.hold_cover) ignore the travel time: the hold
+# itself is the dead-man control. This hard cap is the only other limit.
+COVER_HOLD_MAX_S = 120.0
 
 # Bound on getting a cover motor STARTED (link up + REMOTE_CONTROL session +
 # first COMMAND written).  Opening the session takes anything from under a

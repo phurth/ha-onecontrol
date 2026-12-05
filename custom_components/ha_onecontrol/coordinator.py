@@ -77,6 +77,7 @@ from .const import (
     COVER_CEILING_MIN_PAD_S,
     COVER_CEILING_MAX_PAD_S,
     COVER_CEILING_CAP_S,
+    COVER_HOLD_MAX_S,
     COVER_START_TIMEOUT_S,
     COVER_STOP_TIMEOUT_S,
     RC_SESSION_CONFIRMED_RELEASE_S,
@@ -1611,7 +1612,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         direction_name = {0x01: "FORWARD/EXTEND", 0x02: "REVERSE/RETRACT"}.get(direction & 0xFF, "UNKNOWN")
         travel = self._cover_travel_time_s(cover_key, direction & 0xFF)
-        ceiling = self._cover_safety_ceiling_s(travel)
+        # Hold-to-run: runs while held (the hold is the dead-man control), so the
+        # travel time doesn't end it — stopping and restarting mid-hold would
+        # pause the motor while a new session opens. Only the hold cap applies.
+        hold_mode = cover_key in getattr(self, "_cover_hold_until", {})
+        ceiling = COVER_HOLD_MAX_S if hold_mode else self._cover_safety_ceiling_s(travel)
         started: float | None = None
         handed_off = False  # a newer command now owns the motor
         stop_sent = False
@@ -1681,8 +1686,10 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         _LOGGER.debug("Cover repeater EXIT key=%s gen=%d (current=%d)", cover_key, gen, self._cover_gen.get(cover_key, 0))
                         handed_off = True
                         return
-                    # Hold-to-run: the hold calls stopped arriving.
-                    if self._cover_hold_expired(cover_key):
+                    # Hold-to-run: the hold calls stopped arriving (or hold mode was cleared).
+                    if self._cover_hold_expired(cover_key) or (
+                        hold_mode and cover_key not in self._cover_hold_until
+                    ):
                         _LOGGER.info(
                             "CAN BLE: cover hold released key=%s direction=%s after %.1fs — sending STOP",
                             cover_key, direction_name, time.monotonic() - started,
@@ -1692,7 +1699,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         stop_sent = True
                         return
                     # Normal end of travel: send STOP and stop repeating.
-                    if time.monotonic() - started >= travel:
+                    if not hold_mode and time.monotonic() - started >= travel:
                         _LOGGER.info(
                             "CAN BLE: cover travel complete key=%s direction=%s after %.1fs — sending STOP",
                             cover_key, direction_name, time.monotonic() - started,
@@ -1801,7 +1808,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         direction_name = {0x01: "EXTEND", 0x02: "RETRACT"}.get(direction & 0xFF, "UNKNOWN")
         travel = self._cover_travel_time_s(cover_key, direction & 0xFF)
-        ceiling = self._cover_safety_ceiling_s(travel)
+        # Hold-to-run ignores the travel time (see _cover_command_repeater).
+        hold_mode = cover_key in getattr(self, "_cover_hold_until", {})
+        ceiling = COVER_HOLD_MAX_S if hold_mode else self._cover_safety_ceiling_s(travel)
         started: float | None = None
         stop_sent = False
         try:
@@ -1842,7 +1851,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Phase 2 — hold the direction for the travel time.
             async with asyncio.timeout(ceiling):
                 while True:
-                    if self._cover_hold_expired(cover_key):
+                    if self._cover_hold_expired(cover_key) or (
+                        hold_mode and cover_key not in self._cover_hold_until
+                    ):
                         _LOGGER.info(
                             "H-Bridge: cover hold released key=%s direction=%s after %.1fs — sending STOP",
                             cover_key, direction_name, time.monotonic() - started,
@@ -1851,7 +1862,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                         self._clear_cover_hold(cover_key)
                         stop_sent = True
                         return
-                    if time.monotonic() - started >= travel:
+                    if not hold_mode and time.monotonic() - started >= travel:
                         _LOGGER.info(
                             "H-Bridge: cover travel complete key=%s direction=%s after %.1fs — sending STOP",
                             cover_key, direction_name, time.monotonic() - started,
@@ -1911,8 +1922,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         deadline out, so the motor keeps running smoothly. Made for Home
         Assistant 2026.12's "Button held" trigger repeating at an interval: when
         the button is released (or a repeat is lost) the calls stop and so does
-        the motor, as with the physical panel. Travel time and the safety
-        ceiling still cap the run.
+        the motor, as with the physical panel. The travel time does not end a
+        hold (stopping mid-hold would pause the motor while a new session
+        opens); ``COVER_HOLD_MAX_S`` caps it instead.
         """
         cover_key = self._cover_key_for(table_id, device_id)
         deadline = time.monotonic() + window_s

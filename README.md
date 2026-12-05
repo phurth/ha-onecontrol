@@ -183,7 +183,7 @@ How it stays safe:
 - **Release stops it:** letting go, a cancelled touch, the mouse leaving the button, the page being hidden or the window losing focus all stop the cover at once.
 - **Backstop if the release is lost:** while held, the card keeps telling the integration to keep moving (`ha_onecontrol.hold_cover`), and each signal only lasts `window` seconds. If the signals stop for any other reason, such as the phone sleeping or the connection dropping, the cover stops on its own within the window.
 - **No accidental full runs:** there's no tap-to-open. The Stop button stops the cover at any time.
-- **Limits still apply:** the configured travel time and safety limits cap every run.
+- **Runs while held:** the configured travel time doesn't end a held move (stopping and restarting would pause the motor while a new session opens). The card's `max_hold` (default 30 s) and a 120 s hard limit cap it; normal open/close still runs for the travel time.
 
 The card ships with the integration and is only added when cover control is enabled. It needs no extra installation.
 

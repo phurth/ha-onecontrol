@@ -387,7 +387,9 @@ deadline) and `_cover_hold_direction[key]`:
 - Both repeaters check `_cover_hold_expired` each pass (phase 1 before each
   attempt **and again right before the first COMMAND**, since session setup can
   outlast a short tap; phase 2 before the travel check) and send a bounded STOP
-  labelled `hold-released`. Travel time and the derived ceiling still cap the run.
+  labelled `hold-released`. A hold run ignores the travel time (a STOP at travel time
+  followed by the next hold call would restart the motor through a new REMOTE_CONTROL
+  session, pausing it ~1–2 s on V1); `COVER_HOLD_MAX_S` (120 s) replaces the derived ceiling.
 - Any non-hold `async_cover` call (open/close/stop) and the repeater's own exit
   leave hold mode (`_clear_cover_hold`).
 
