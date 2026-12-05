@@ -30,11 +30,11 @@
 - [11. Evolution Notes (Commit History)](#11-evolution-notes-commit-history)
 - [12. Known Constraints](#12-known-constraints)
 - [13. Extension Guidelines](#13-extension-guidelines)
-- [14. APK Parity Analysis (June 2025)](#14-apk-parity-analysis-june-2025)
+- [14. Official App Parity Analysis (June 2025)](#14-official-app-parity-analysis-june-2025)
   - [14.1 Implemented (this analysis)](#141-implemented-this-analysis)
-  - [14.2 APK Features Present in HA (Verified)](#142-apk-features-present-in-ha-verified)
-  - [14.3 APK Features NOT in HA](#143-apk-features-not-in-ha)
-  - [14.4 Device Categories from APK](#144-device-categories-from-apk)
+  - [14.2 Official App Features Present in HA (Verified)](#142-official-app-features-present-in-ha-verified)
+  - [14.3 Official App Features NOT in HA](#143-official-app-features-not-in-ha)
+  - [14.4 Device Categories in the Official App](#144-device-categories-in-the-official-app)
   - [14.5 HVAC Capability Byte Verification](#145-hvac-capability-byte-verification)
 
 ## 1. Purpose and Scope
@@ -335,9 +335,8 @@ button — so HA's discrete open/close/stop taps are translated into a repeating
 - **Non-CAN (`_hbridge_cover_repeater`):** the equivalent H-Bridge ACTION frame
   is resent on the same held-button cadence.
 
-Direction byte mapping (HA logical → IDS-CAN `COMMAND_MODE` byte, decompiled
-from the official app's
-`LogicalDeviceRelayHBridgeMomentaryCommandType2.ToCommand`):
+Direction byte mapping (HA logical → IDS-CAN `COMMAND_MODE` byte, as the official
+app sends it for momentary H-bridge motors):
 
 | HA direction | COMMAND_MODE | Meaning |
 |--------------|--------------|---------|
@@ -572,26 +571,26 @@ Recent trajectory includes:
 4. Add observability counters before introducing new protocol surfaces.
 5. Use guarded optimistic windows where delayed echoes are common.
 
-## 14. APK Parity Analysis (June 2025)
+## 14. Official App Parity Analysis (June 2025)
 
-Analysis of the official OneControl Android APK (Xamarin/.NET, decompiled assemblies)
-identified the following gaps between the mobile app and this HA integration.
+A comparison with the official OneControl Android app identified the following gaps
+between the mobile app and this HA integration.
 
 ### 14.1 Implemented (this analysis)
 
-- **HVAC Schedule Mode (heat_mode=4):** The APK supports a programmed schedule mode
+- **HVAC Schedule Mode (heat_mode=4):** The official app supports a programmed schedule mode
   (`ProgramedCommand` in ZoneStatus). Added `HVAC_MODE_SCHEDULE = 4` and mapped it to
   HA `HVACMode.AUTO`. Previously unmapped mode 4 fell through to OFF.
 
-- **Electric Heat Capability:** The APK distinguishes gas heat from electric heat
+- **Electric Heat Capability:** The official app distinguishes gas heat from electric heat
   (`IsElectricHeat` capability). Added `HVAC_CAP_ELECTRIC_HEAT = 0x10` and detection
   for `active_status=4` (electric heat active). Previously only gas (status 5-6) and
   heat pump (status 3) were detected; electric heat was visible as HEATING action but
   not tracked as a capability.
 
-### 14.2 APK Features Present in HA (Verified)
+### 14.2 Official App Features Present in HA (Verified)
 
-| APK Feature | HA Implementation | Status |
+| Official App Feature | HA Implementation | Status |
 |-------------|-------------------|--------|
 | Relay/latching switches | `switch.py` — OneControlSwitch | Matches |
 | Generator start/stop | `switch.py` — OneControlGeneratorSwitch | Matches |
@@ -617,28 +616,28 @@ identified the following gaps between the mobile app and this HA integration.
 | COBS/CRC framing | `protocol/cobs.py`, `protocol/crc8.py` | Matches |
 | TEA encryption (Step 1/2, CAN-BLE key/seed) | `protocol/tea.py` | Matches |
 
-### 14.3 APK Features NOT in HA
+### 14.3 Official App Features NOT in HA
 
-| APK Feature | Reason | Priority |
+| Official App Feature | Reason | Priority |
 |-------------|--------|----------|
-| **Generator Auto-Start** (`IsAutoRunOnTempAvailable`, timers, schedules) | Requires PID read/write for auto-start configuration. PID addresses need reverse-engineering from APK. | Medium |
+| **Generator Auto-Start** (`IsAutoRunOnTempAvailable`, timers, schedules) | Requires PID read/write for auto-start configuration. The PID addresses are not yet known. | Medium |
 | **Leveler Control** (Type 1/3/4/5 button commands, jack movement, calibration, zero point, home jacks, RF remote pairing, cold weather mode, auto-level, auto-ground, panic stop) | Requires IDS-CAN REMOTE_CONTROL session management and leveler-specific command encoding. `IDS_CAN_REQUEST_LEVELER_TYPE_5_CONTROL` (0x60) is defined in `ids_can_wire.py`. | Medium |
 | **DC Power / Battery Monitor** (chemistry, capacity, charge state) | Separate device type with its own PIDs. Not exposed via MyRvLink events. | Low |
 | **Tire Linc / TPMS** (tire pressure, temperature, sensor battery) | Companion BLE device (`com.idselectronics.linctab.app_remote`), not part of OneControl gateway. | Low |
 | **Camera Integration** (firmware, password, settings) | Separate device ecosystem. | Low |
-| **Firmware Update / OTA** | `MyRvLinkCommandSoftwareUpdateAuthorization` exists in APK DLLs but is complex and risky without hardware testing. | Low |
-| **Cloud/Remote Access** (MyRvCloud, RvCloudIoT) | Deliberately local-only for HA. Cloud DLLs: `OneControl.Remote.MyRvCloud.dll`, `OneControl.Direct.RvCloudIoT.dll`. | Won't implement |
-| **TCP/IP Direct Connection** (`OneControl.Direct.MyRvLinkTcpIp.dll`) | BLE-only for HA by design. | Won't implement |
-| **Light Groups** (All Lights On/Off) | `AllLightsGroupBehaviorCapability` in APK. Could be implemented as HA scripts. | Low |
+| **Firmware Update / OTA** | Supported by the official app but complex and risky without hardware testing. | Low |
+| **Cloud/Remote Access** (MyRvCloud, RvCloudIoT) | Deliberately local-only for HA. | Won't implement |
+| **TCP/IP Direct Connection** | BLE-only for HA by design. | Won't implement |
+| **Light Groups** (All Lights On/Off) | Offered by the official app. Could be implemented as HA scripts. | Low |
 | **Awning Wind Sensor / Auto-Protect** | `awning_sensor_wind_alert`, `awning_auto_protected`. May require separate BLE accessory (`IdsCanAccessoryBle`). | Low |
 | **Electronic Sway Control** | `electronic_sway_control`, `IsSavingSwayFeature`. Separate chassis system. | Low |
 | **Anti-Lock Brakes** | `anti_lock_brakes`, `abs_connect`. Separate chassis system. | Low |
 | **Sleep Timer** | `sleep_timer`, `SleepTimerValueText`. Convenience feature, not critical. | Low |
 | **Door Lock Power Modes** (normal/low/storage) | Power mode configuration beyond basic lock state. | Low |
 
-### 14.4 Device Categories from APK
+### 14.4 Device Categories in the Official App
 
-The APK organizes devices into the following UI groups (from `OneControl.Devices.dll`):
+The official app organizes devices into the following UI groups:
 
 - **Bed Lifts** — TV lifts, bed lifts, roof lifts
 - **Leveling** — Levelers Type 1-6, stabilizers, jacks
@@ -653,9 +652,9 @@ HA maps these to native entity types (cover, light, switch) based on function na
 
 ### 14.5 HVAC Capability Byte Verification
 
-APK capability flags vs HA implementation:
+Official app capability flags vs HA implementation:
 
-| APK Flag | HA Constant | Bit | Detected By |
+| Official App Flag | HA Constant | Bit | Detected By |
 |----------|-------------|-----|-------------|
 | `HasAirConditioner` | `HVAC_CAP_AC` | 0x02 | active_status=2 |
 | `HasHeatPump` | `HVAC_CAP_HEAT_PUMP` | 0x04 | active_status=3 |
@@ -663,5 +662,4 @@ APK capability flags vs HA implementation:
 | `IsElectricHeat` | `HVAC_CAP_ELECTRIC_HEAT` | 0x10 | active_status=4 (NEW) |
 | `IsMultiSpeedFan` | `HVAC_CAP_MULTISPEED_FAN` | 0x08 | fan_mode=2 (low) |
 
-These match the APK's `OnDeviceCapabilityChanged` event handling in
-`LogicalDeviceClimateZone`.
+These match how the official app handles climate-zone capability changes.
