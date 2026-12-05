@@ -4,6 +4,29 @@ Home Assistant HACS integration for OneControl BLE gateways (Lippert/LCI).
 
 Connects directly to OneControl BLE gateways via the HA Bluetooth stack, authenticates using the TEA protocol, and creates native HA entities for RV device monitoring and control.
 > **Disclaimer:** This is an independent community integration and is not affiliated with, endorsed by, or supported by Lippert Components or any of its affiliates. Use it at your own risk.
+
+## Contents
+
+- [Installation](#installation)
+  - [HACS (recommended)](#hacs-recommended)
+  - [Manual](#manual)
+- [Configuration](#configuration)
+  - [Push-to-Pair gateways (newer)](#push-to-pair-gateways-newer)
+  - [PIN-based gateways](#pin-based-gateways)
+- [PIN Gateway Requirements](#pin-gateway-requirements)
+  - [Direct USB Bluetooth adapter (supported)](#direct-usb-bluetooth-adapter-supported)
+  - [More than one Bluetooth adapter or proxy](#more-than-one-bluetooth-adapter-or-proxy)
+  - [ESPHome Bluetooth Proxy (not supported for PIN gateways)](#esphome-bluetooth-proxy-not-supported-for-pin-gateways)
+  - [Experimental: pre-bond the ESP32 to the gateway](#experimental-pre-bond-the-esp32-to-the-gateway)
+- [Confirmed gateways](#confirmed-gateways)
+  - [What will not appear](#what-will-not-appear)
+- [Supported Devices](#supported-devices)
+- [Cover control](#cover-control)
+- [Awning and slide card](#awning-and-slide-card)
+- [Hold-to-run from automations and physical buttons](#hold-to-run-from-automations-and-physical-buttons)
+- [Screenshots](#screenshots)
+- [License](#license)
+
 ## Installation
 
 ### HACS (recommended)
@@ -142,7 +165,7 @@ panel, that is the hardware layout rather than an integration fault.
 
 - **Tank Sensors** — Fresh, grey, black tank levels (%)
 
-- **Cover/Slide Sensors** — H-Bridge status (Opening/Closing/Stopped) — state-only for safety
+- **Covers (awnings, slides)** — H-Bridge status (Opening/Closing/Stopped). Moving them is **off by default**: timed open/close and hold-to-run are two separate opt-ins under **Configure**. See [Cover control](#cover-control).
 
 - **Generator** — Start/stop control with status monitoring
 
@@ -155,6 +178,121 @@ panel, that is the hardware layout rather than an integration fault.
 - **Diagnostics** — One-click state dump from Settings → Devices & Services → OneControl → ⋮ → Download diagnostics
 
 - **DTC Fault Codes** — 1,934 diagnostic trouble codes with HA event firing for gas appliance faults
+
+## Cover control
+
+> **Off by default, and every part of it is opt-in.** The awnings and slides are driven by H-bridge motors with no
+> limit switches and no automatic supervision. Any way of moving them from Home Assistant can damage an awning or
+> slide, through an obstruction, over-extension or a run that doesn't stop when it should. Only turn cover control
+> on if you understand and accept that risk.
+
+There are two separate ways Home Assistant can move a cover. Each has its own tick box under
+**Settings → Devices & services → OneControl → Configure**; turn on either, both or neither.
+
+| | **Timed open/close** | **Hold-to-run** |
+|---|---|---|
+| Started by | Home Assistant's standard cover controls: the open/close buttons in a cover's dialog, cover cards, voice assistants, automations (`cover.open_cover` / `cover.close_cover`) | The `ha_onecontrol.hold_cover` action: the OneControl dashboard cards below, or an automation driven by a held button |
+| How long it runs | One command runs the motor for the cover's **travel time**, then stops it, even if nothing else is sent | Only while hold signals keep arriving; it stops within about a second after they stop |
+| Limits | Travel time, plus a failsafe stop derived from it | The card's `max_hold` (default 30 s) and a 120 s hard limit |
+| Settings | **Timing control** page (shown when timed control is on): a fallback travel time, and optional extend/retract times per cover | Card options (below) |
+
+Neither path needs anyone to be watching the cover. A timed command keeps the motor running for the whole travel
+time on its own. A hold can be kept going from a remote dashboard or by an automation. What hold-to-run adds is
+that the motor stops by itself when the signals stop (button released, app closed, connection lost).
+
+With either path on, the covers appear as cover entities and can always be stopped (`cover.stop_cover`). With only
+hold-to-run on, a cover's open/close buttons are hidden and `cover.open_cover` / `cover.close_cover` are refused.
+With both off, covers appear as state-only sensors.
+
+Upgrading from 1.0.61 or earlier: if cover control was on, it carries over as **timed open/close**. Hold-to-run
+stays off until you tick it.
+
+## Awning and slide card
+
+Awning and slide motors only run while their panel button is held. With **hold-to-run** turned on, the integration adds a dashboard card that works the same way: **press and hold Extend or Retract to move, let go to stop.**
+
+Add it from the dashboard card picker (**OneControl Cover (awning/slide)**; search "OneControl" or "cover") or in YAML:
+
+```yaml
+type: custom:onecontrol-cover-card
+entity: cover.awning
+```
+
+| Option | Default | |
+|---|---|---|
+| `entity` | | The OneControl cover (required) |
+| `name` | entity name | |
+| `window` | `1.0` | Seconds each signal keeps the motor running (0.3–5) |
+| `interval` | `300` | Milliseconds between signals while held (kept to at most half the window) |
+| `hold_delay` | `0` | Milliseconds to hold before the cover starts moving, e.g. `1000` for slides |
+| `max_hold` | `30` | Seconds; the card stops after this even if the button is still held |
+| `extend_label` / `retract_label` | Extend / Retract | Button labels |
+| `show_stop` | `true` | `false` hides the Stop button. Releasing Extend/Retract already stops the card's own moves; Stop also stops a run started elsewhere (another card, the more-info dialog, an automation) |
+
+**Compact button.** For a cleaner dashboard, use **OneControl Cover Button (awning/slide)** instead: a small
+button showing the cover's name and state. Tap it and the Extend / Stop / Retract hold controls open in a pop-up;
+closing the pop-up (✕, tapping outside it, Escape) releases a hold in progress. **More info** in the pop-up opens
+Home Assistant's standard dialog for the cover.
+
+```yaml
+type: custom:onecontrol-cover-button
+entity: cover.awning
+```
+
+It takes the options above, plus `icon`. (Home Assistant's own more-info dialog for a cover can't show
+hold-to-run controls, so the button uses its own pop-up.)
+
+**Tile card feature.** To keep Home Assistant's standard Tile card, add the hold controls to it as a feature:
+**Add feature → OneControl hold-to-run controls** in the Tile card editor, or in YAML:
+
+```yaml
+type: tile
+entity: cover.awning
+features:
+  - type: custom:onecontrol-hold-controls
+```
+
+The feature shows Extend / Stop / Retract in a row under the tile (tapping the tile still opens the standard
+more-info dialog). Its options (`window`, `max_hold`, `show_stop`, labels…) are set in YAML.
+
+How it stays safe:
+
+- **Release stops it:** letting go, a cancelled touch, the mouse leaving the button, the page being hidden or the window losing focus all stop the cover at once.
+- **Backstop if the release is lost:** while held, the card keeps telling the integration to keep moving (`ha_onecontrol.hold_cover`), and each signal only lasts `window` seconds. If the signals stop for any other reason, such as the phone sleeping or the connection dropping, the cover stops on its own within the window.
+- **No accidental full runs:** there's no tap-to-open. The Stop button stops the cover at any time.
+- **Runs while held:** the configured travel time doesn't end a held move (stopping and restarting would pause the motor while a new session opens). The card's `max_hold` (default 30 s) and a 120 s hard limit cap it; normal open/close still runs for the travel time.
+
+The cards ship with the integration and are loaded when either cover control path is on; they need no extra installation. Their buttons work only with **hold-to-run** turned on, and otherwise say so.
+
+## Hold-to-run from automations and physical buttons
+
+With **hold-to-run** turned on, the cards use the `ha_onecontrol.hold_cover` action, which works anywhere: each call keeps the cover moving for `window` seconds (default 1), and the cover stops when the calls stop.
+
+**Physical buttons (Home Assistant 2026.12 or newer):** 2026.12's **Button held** trigger repeats at an interval while a physical button is held, for example a Zigbee remote through ZHA. Point it at `hold_cover`:
+
+```yaml
+alias: Awning out while the remote button is held
+mode: single
+triggers:
+  - trigger: button.held
+    target:
+      entity_id: event.awning_remote_button_1
+    options:
+      interval:
+        milliseconds: 400
+actions:
+  - action: ha_onecontrol.hold_cover
+    target:
+      entity_id: cover.awning
+    data:
+      direction: open   # or close
+      window: 1
+```
+
+- Repeat the call well inside the window (an interval of about half the window), so one late repeat doesn't stop the cover.
+- For an instant stop on release, add a second automation: **Button hold ended** → `cover.stop_cover`. It's optional, because the window stops the cover anyway.
+- The button must report both the start and the end of a hold for **Button held** to repeat (most ZHA remotes do).
+- Home Assistant stops repeating after 30 seconds of holding. A slide that takes longer needs a timed open/close (with timed control turned on), which runs for its configured travel time.
 
 ## Screenshots
 Gateway Device

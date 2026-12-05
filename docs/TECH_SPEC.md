@@ -1,5 +1,42 @@
 # OneControl HACS Integration — Technical Specification
 
+## Contents
+
+- [1. Purpose and Scope](#1-purpose-and-scope)
+- [2. Integration Snapshot](#2-integration-snapshot)
+- [3. Configuration and Entry Setup](#3-configuration-and-entry-setup)
+- [4. Runtime Lifecycle](#4-runtime-lifecycle)
+- [5. Protocol and Transport Model](#5-protocol-and-transport-model)
+  - [5.1 Authentication/session flow](#51-authenticationsession-flow)
+  - [5.2 Frame handling](#52-frame-handling)
+  - [5.2.1 Lippert manufacturer advertisement parsing](#521-lippert-manufacturer-advertisement-parsing)
+  - [5.2.2 Unity X180T gateway model](#522-unity-x180t-gateway-model)
+  - [5.3 Identity model](#53-identity-model)
+  - [5.4 BLE adapter source pinning](#54-ble-adapter-source-pinning)
+  - [5.5 RGB light protocol](#55-rgb-light-protocol)
+- [6. State and Entity Model](#6-state-and-entity-model)
+- [7. Command and Control Surface](#7-command-and-control-surface)
+- [8. Reliability and Recovery](#8-reliability-and-recovery)
+- [9. Diagnostics and Observability](#9-diagnostics-and-observability)
+- [10. Security and Safety Notes](#10-security-and-safety-notes)
+- [10.1 Cover Control and Movement Safety](#101-cover-control-and-movement-safety)
+  - [REMOTE_CONTROL session heartbeat](#remote_control-session-heartbeat)
+  - [Travel time + derived safety ceiling](#travel-time--derived-safety-ceiling)
+  - [When the travel clock starts](#when-the-travel-clock-starts)
+  - [Failsafe STOP is itself bounded](#failsafe-stop-is-itself-bounded)
+  - [Hold-to-run (ha_onecontrol.hold_cover)](#hold-to-run-ha_onecontrolhold_cover)
+  - [Awning/slide dashboard card (frontend/onecontrol-cover-card.js)](#awningslide-dashboard-card-frontendonecontrol-cover-cardjs)
+  - [Releasing sessions: the panel must get the device back](#releasing-sessions-the-panel-must-get-the-device-back)
+- [11. Evolution Notes (Commit History)](#11-evolution-notes-commit-history)
+- [12. Known Constraints](#12-known-constraints)
+- [13. Extension Guidelines](#13-extension-guidelines)
+- [14. APK Parity Analysis (June 2025)](#14-apk-parity-analysis-june-2025)
+  - [14.1 Implemented (this analysis)](#141-implemented-this-analysis)
+  - [14.2 APK Features Present in HA (Verified)](#142-apk-features-present-in-ha-verified)
+  - [14.3 APK Features NOT in HA](#143-apk-features-not-in-ha)
+  - [14.4 Device Categories from APK](#144-device-categories-from-apk)
+  - [14.5 HVAC Capability Byte Verification](#145-hvac-capability-byte-verification)
+
 ## 1. Purpose and Scope
 
 `ha_onecontrol` is a Home Assistant BLE integration for Lippert/LCI OneControl gateways. It provides native entity discovery and control for relays, lights, HVAC zones, covers, tanks, generator telemetry, and diagnostics.
@@ -371,6 +408,59 @@ cancellation exits instead of resending a direction behind the STOP.
 Added (2026-09-03) after a runaway awning event; reshaped (2026-10-04) to split
 travel time from the derived ceiling per multi-cover review feedback; travel
 clock and bounded failsafe (2026-10-25) after multi-cover rig testing.
+
+### Hold-to-run (`ha_onecontrol.hold_cover`)
+
+Entity action on covers (registered by the cover platform, so only when cover
+control is enabled): `direction` (open/close), `window` (0.3–5 s, default 1).
+`coordinator.async_cover_hold` keeps `_cover_hold_until[key]` (monotonic
+deadline) and `_cover_hold_direction[key]`:
+
+- First call (or a direction change): set the deadline and start the normal
+  repeater via `async_cover(..., hold=True)`. `_cover_hold_starting` marks the
+  start in progress (the CAN session can take ~3.5 s before the repeater
+  exists), so repeats arriving meanwhile only extend the deadline.
+- Repeats in the same direction while the repeater runs: only push the deadline.
+- Both repeaters check `_cover_hold_expired` each pass (phase 1 before each
+  attempt **and again right before the first COMMAND**, since session setup can
+  outlast a short tap; phase 2 before the travel check) and send a bounded STOP
+  labelled `hold-released`. A hold run ignores the travel time (a STOP at travel time
+  followed by the next hold call would restart the motor through a new REMOTE_CONTROL
+  session, pausing it ~1–2 s on V1); `COVER_HOLD_MAX_S` (120 s) replaces the derived ceiling.
+- **Opt-in paths (options):** `enable_timed_cover_control` (standard open/close, travel time) and
+  `enable_hold_cover_control` (`hold_cover` action registered, cards usable), both off by default; the cover
+  platform loads when either is on. Hold-only covers report `supported_features = STOP` and refuse
+  open/close. The pre-1.0.62 `enable_cover_control` reads as timed-only and is dropped on the next save.
+  Travel times sit on the `timing` options step, shown only when timed control is on.
+- **STOP and sessions (V1):** a STOP for a running cover is written on the session that run
+  already holds, and the run's teardown then releases it; a STOP with nothing running opens a
+  session, writes STOP and releases it at once. Leaving a STOP-only session open for the idle
+  janitor (2 s) made the next press get seed BUSY, fall back to the gateway's auto-session
+  wrapper and then lose it (termination 0x0F) when the explicit session opened: a slow start
+  and a ~1 s pause just after the motor started.
+- Any non-hold `async_cover` call (open/close/stop) and the repeater's own exit
+  leave hold mode (`_clear_cover_hold`).
+
+Designed for Home Assistant 2026.12's `button.held` trigger with
+`options.interval` (repeats while a physical button is held; HA caps repeats at
+30 s): the motor runs only while repeats arrive, like the panel's press-and-hold,
+and a lost `button.hold_ended` can't leave it running beyond `window`.
+
+### Awning/slide dashboard card (`frontend/onecontrol-cover-card.js`)
+
+Plain JS custom element (no build step, no dependencies), served by `card.py` from
+`/ha_onecontrol/onecontrol-cover-card.js` (`StaticPathConfig`) and added with
+`frontend.add_extra_js_url(...?v=<integration version>)`. Registered once per run, from
+`async_setup_entry`, only when an entry has cover control enabled; manifest depends on
+`http` and `frontend`. While Extend/Retract is held (pointerdown; `touch-action: none`)
+it calls `hold_cover` at once and every `interval` ms; pointerup / pointercancel /
+pointerleave / lostpointercapture, `visibilitychange` (hidden), window `blur`, button
+blur, key up, or `max_hold` release it and send `cover.stop_cover`. Optional
+`hold_delay` before motion; no tap action (button-card's `tap_action` default `toggle`
+would fully open a cover). Buttons are disabled when the entity is unavailable or
+`ha_onecontrol.hold_cover` is missing (cover control off). Tests:
+`tests/test_cover_card_browser.py` (headless Chromium, skipped without Playwright) and
+`tests/test_cover_card_registration.py`.
 
 ### Releasing sessions: the panel must get the device back
 

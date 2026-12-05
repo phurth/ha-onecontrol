@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+import voluptuous as vol
+
 from homeassistant.components.cover import (
     CoverDeviceClass,
     CoverEntity,
@@ -23,6 +25,8 @@ from homeassistant.components.cover import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -33,6 +37,13 @@ from .entity import DeviceEntityAdder, OneControlDeviceEntity
 from .protocol.events import CoverStatus
 
 _LOGGER = logging.getLogger(__name__)
+
+SERVICE_HOLD_COVER = "hold_cover"
+ATTR_DIRECTION = "direction"
+ATTR_WINDOW = "window"
+DEFAULT_HOLD_WINDOW_S = 1.0
+MIN_HOLD_WINDOW_S = 0.3
+MAX_HOLD_WINDOW_S = 5.0
 
 
 async def async_setup_entry(
@@ -62,6 +73,22 @@ async def async_setup_entry(
     coordinator.register_event_callback(_on_event)
     _sweep()
 
+    # Hold-to-run, e.g. from the dashboard cards or Home Assistant 2026.12's
+    # "Button held" trigger. Only registered when the user turned on
+    # hold-to-run cover control.
+    if not getattr(coordinator, "cover_hold_enabled", False):
+        return
+    entity_platform.async_get_current_platform().async_register_entity_service(
+        SERVICE_HOLD_COVER,
+        {
+            vol.Required(ATTR_DIRECTION): vol.In(["open", "close"]),
+            vol.Optional(ATTR_WINDOW, default=DEFAULT_HOLD_WINDOW_S): vol.All(
+                vol.Coerce(float), vol.Range(min=MIN_HOLD_WINDOW_S, max=MAX_HOLD_WINDOW_S)
+            ),
+        },
+        "async_hold_cover",
+    )
+
 
 class OneControlCover(OneControlDeviceEntity, CoordinatorEntity[OneControlCoordinator], CoverEntity):
     """Cover entity with open/close/stop control.
@@ -72,11 +99,20 @@ class OneControlCover(OneControlDeviceEntity, CoordinatorEntity[OneControlCoordi
 
     _attr_has_entity_name = True
     _attr_device_class = CoverDeviceClass.AWNING
-    _attr_supported_features = (
-        CoverEntityFeature.OPEN
-        | CoverEntityFeature.CLOSE
-        | CoverEntityFeature.STOP
-    )
+
+    @property
+    def supported_features(self) -> CoverEntityFeature:
+        """Open/close only with timed control on; Stop is always offered."""
+        if getattr(self.coordinator, "cover_timed_enabled", False):
+            return CoverEntityFeature.OPEN | CoverEntityFeature.CLOSE | CoverEntityFeature.STOP
+        return CoverEntityFeature.STOP
+
+    def _require_timed(self) -> None:
+        if not getattr(self.coordinator, "cover_timed_enabled", False):
+            raise ServiceValidationError(
+                "Timed open/close is turned off for this OneControl gateway. Turn on timed cover "
+                "control in the integration's options, or use hold-to-run (ha_onecontrol.hold_cover)."
+            )
 
     def __init__(
         self,
@@ -156,14 +192,16 @@ class OneControlCover(OneControlDeviceEntity, CoordinatorEntity[OneControlCoordi
         }
 
     async def async_open_cover(self, **kwargs: Any) -> None:
-        """Open the cover (extend motor)."""
+        """Open the cover (extend motor) for its travel time."""
         self._oc_require_address()
+        self._require_timed()
         _LOGGER.info("Cover open requested key=%s table=%d device=0x%02X", self._key, self._table_id, self._device_id)
         await self.coordinator.async_cover(self._table_id, self._device_id, 0x01)
 
     async def async_close_cover(self, **kwargs: Any) -> None:
-        """Close the cover (retract motor)."""
+        """Close the cover (retract motor) for its travel time."""
         self._oc_require_address()
+        self._require_timed()
         _LOGGER.debug("Cover close key=%s table=%d device=0x%02X", self._key, self._table_id, self._device_id)
         await self.coordinator.async_cover(self._table_id, self._device_id, 0x02)
 
@@ -172,6 +210,22 @@ class OneControlCover(OneControlDeviceEntity, CoordinatorEntity[OneControlCoordi
         self._oc_require_address()
         _LOGGER.debug("Cover stop key=%s table=%d device=0x%02X", self._key, self._table_id, self._device_id)
         await self.coordinator.async_cover(self._table_id, self._device_id, 0x00)
+
+    async def async_hold_cover(self, direction: str, window: float = DEFAULT_HOLD_WINDOW_S) -> None:
+        """Move only while this keeps being called, like holding the panel button.
+
+        Each call keeps the motor running for ``window`` seconds; when calls
+        stop (button released, or a repeat lost), the cover stops.
+        """
+        self._oc_require_address()
+        if not getattr(self.coordinator, "cover_hold_enabled", False):
+            raise ServiceValidationError(
+                "Hold-to-run is turned off for this OneControl gateway. Turn on hold-to-run "
+                "cover control in the integration's options."
+            )
+        await self.coordinator.async_cover_hold(
+            self._table_id, self._device_id, 0x01 if direction == "open" else 0x02, window
+        )
 
     async def async_will_remove_from_hass(self) -> None:
         self._unsub()

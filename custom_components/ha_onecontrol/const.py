@@ -1,5 +1,10 @@
 """Constants for the OneControl BLE integration."""
 
+from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
+
 DOMAIN = "ha_onecontrol"
 
 # ---------------------------------------------------------------------------
@@ -153,7 +158,25 @@ CONF_PAIRING_METHOD = "pairing_method"
 CONF_BONDED_SOURCE = "bonded_source"
 CONF_GATEWAY_FAMILY = "gateway_family"
 CONF_ADVERTISED_GATEWAY_VERSION = "advertised_gateway_version"
+# Cover control is opt-in, as two separate paths (both off by default):
+# * timed: Home Assistant's standard open/close runs the motor for a travel time;
+# * hold-to-run: ha_onecontrol.hold_cover runs it only while hold calls keep coming.
+# Cover entities exist when either is on. The legacy single switch below
+# (before 1.0.62) meant timed control and is migrated on the next options save.
+CONF_ENABLE_TIMED_COVER_CONTROL = "enable_timed_cover_control"
+CONF_ENABLE_HOLD_COVER_CONTROL = "enable_hold_cover_control"
 CONF_ENABLE_COVER_CONTROL = "enable_cover_control"
+
+
+def cover_control_modes(options: Mapping[str, Any]) -> tuple[bool, bool]:
+    """(timed, hold-to-run) cover control as enabled in an entry's options."""
+    if CONF_ENABLE_TIMED_COVER_CONTROL in options:
+        timed = bool(options.get(CONF_ENABLE_TIMED_COVER_CONTROL))
+    else:
+        timed = bool(options.get(CONF_ENABLE_COVER_CONTROL))
+    return timed, bool(options.get(CONF_ENABLE_HOLD_COVER_CONTROL))
+
+
 # Fallback cover travel time (seconds): how long one open/close press runs the
 # motor when a cover has no per-cover override.  This is what a user tunes per
 # coach.  The key name is historical (it started as the safety bound); its
@@ -218,6 +241,9 @@ DEFAULT_COVER_SAFETY_TIMEOUT = 6.0
 COVER_CEILING_MIN_PAD_S = 2.0
 COVER_CEILING_MAX_PAD_S = 5.0
 COVER_CEILING_CAP_S = 90.0
+# Hold-to-run moves (ha_onecontrol.hold_cover) ignore the travel time: the hold
+# itself is the dead-man control. This hard cap is the only other limit.
+COVER_HOLD_MAX_S = 120.0
 
 # Bound on getting a cover motor STARTED (link up + REMOTE_CONTROL session +
 # first COMMAND written).  Opening the session takes anything from under a

@@ -1,0 +1,23 @@
+hold_cover:
+  target:
+    entity:
+      integration: ha_onecontrol
+      domain: cover
+  fields:
+    direction:
+      required: true
+      selector:
+        select:
+          options:
+            - "open"
+            - "close"
+    window:
+      required: false
+      default: 1.0
+      selector:
+        number:
+          min: 0.3
+          max: 5
+          step: 0.1
+          unit_of_measurement: seconds
+          mode: box
