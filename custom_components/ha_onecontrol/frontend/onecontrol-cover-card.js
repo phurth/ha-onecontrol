@@ -237,7 +237,7 @@ class OneControlCoverCard extends HTMLElement {
     const hint = this.shadowRoot.querySelector(".hint");
     hint.textContent = serviceReady
       ? "Press and hold to move. Release to stop."
-      : "Turn on cover control in the OneControl integration's options to use this card.";
+      : "Turn on hold-to-run cover control in the OneControl integration's options to use this card.";
     this._showError(this._error);
   }
 

@@ -15,7 +15,7 @@ from .const import (
     CONF_BLUETOOTH_PIN,
     CONF_BONDED_SOURCE,
     CONF_CLIMATE_ZONES,
-    CONF_ENABLE_COVER_CONTROL,
+    cover_control_modes,
     CONF_GATEWAY_FAMILY,
     CONF_PAIRING_METHOD,
     GATEWAY_FAMILY_X180T,
@@ -45,7 +45,7 @@ _OPTIONAL_PLATFORMS: tuple[str, ...] = ("cover",)
 def _enabled_platforms(entry: ConfigEntry) -> list[str]:
     """Return the platforms to forward for *entry*, honouring cover opt-in."""
     platforms = list(PLATFORMS)
-    if entry.options.get(CONF_ENABLE_COVER_CONTROL):
+    if any(cover_control_modes(entry.options)):
         platforms.extend(_OPTIONAL_PLATFORMS)
     return platforms
 

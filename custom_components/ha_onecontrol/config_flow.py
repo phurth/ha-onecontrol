@@ -25,6 +25,8 @@ from .const import (
     CONF_CLIMATE_ZONES,
     CONF_CONFIGURE_CLIMATE_ZONES,
     CONF_ENABLE_COVER_CONTROL,
+    CONF_ENABLE_HOLD_COVER_CONTROL,
+    CONF_ENABLE_TIMED_COVER_CONTROL,
     CONF_GATEWAY_FAMILY,
     CONF_CONFIGURE_COVER_TRAVEL,
     CONF_COVER_SAFETY_TIMEOUT,
@@ -48,6 +50,7 @@ from .const import (
     DOMAIN,
     GATEWAY_FAMILY_LEGACY,
     GATEWAY_FAMILY_X180T,
+    cover_control_modes,
     GATEWAY_NAME_PREFIX,
     LIPPERT_MANUFACTURER_ID,
     LIPPERT_MANUFACTURER_ID_ALT,
@@ -439,8 +442,11 @@ class OneControlConfigFlow(ConfigFlow, domain=DOMAIN):
 class OneControlOptionsFlow(OptionsFlow):
     """Handle options for an existing OneControl entry.
 
-    Cover (awning/slide) motor control is opt-in and off by default.  When
-    enabled, two travel-time notions are kept distinct:
+    Cover (awning/slide) motor control is opt-in and off by default, as two
+    separate tick boxes: **timed** open/close (standard cover controls run the
+    motor for a travel time) and **hold-to-run** (``ha_onecontrol.hold_cover``).
+    The travel times live on their own "timing" page, shown only when timed
+    control is on, and keep two notions distinct:
 
     * the **fallback travel time** (``cover_safety_timeout``) — how long one
       open/close press runs the motor when a cover has no override, and
@@ -531,45 +537,22 @@ class OneControlOptionsFlow(OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        """Manage the options: cover control, travel time, climate zones."""
+        """Manage the options: the two cover control paths, climate zones."""
         current = self.config_entry.options
-
-        def _schema() -> vol.Schema:
-            return vol.Schema(
-                {
-                    vol.Required(
-                        CONF_ENABLE_COVER_CONTROL,
-                        default=current.get(CONF_ENABLE_COVER_CONTROL, False),
-                    ): bool,
-                    vol.Required(
-                        CONF_COVER_SAFETY_TIMEOUT,
-                        default=current.get(
-                            CONF_COVER_SAFETY_TIMEOUT,
-                            DEFAULT_COVER_SAFETY_TIMEOUT,
-                        ),
-                    ): vol.All(vol.Coerce(float), vol.Range(min=1.0, max=60.0)),
-                    vol.Required(
-                        CONF_CONFIGURE_COVER_TRAVEL,
-                        default=bool(current.get(CONF_COVER_TRAVEL)),
-                    ): bool,
-                    vol.Required(
-                        CONF_CONFIGURE_CLIMATE_ZONES, default=False
-                    ): bool,
-                }
-            )
+        timed, hold = cover_control_modes(current)
 
         if user_input is not None:
-            self._enable_cover_control = bool(user_input[CONF_ENABLE_COVER_CONTROL])
-            self._fallback_travel = float(user_input[CONF_COVER_SAFETY_TIMEOUT])
+            self._enable_timed = bool(user_input[CONF_ENABLE_TIMED_COVER_CONTROL])
+            self._enable_hold = bool(user_input[CONF_ENABLE_HOLD_COVER_CONTROL])
+            # Kept unless the timing page changes it, so turning timed control
+            # off and on again doesn't lose the travel times.
+            self._fallback_travel = float(
+                current.get(CONF_COVER_SAFETY_TIMEOUT, DEFAULT_COVER_SAFETY_TIMEOUT)
+            )
             # Start from the stored overrides so covers the user does not walk
             # through (or that are offline right now) keep their values.
             self._travel_merged = self._existing_overrides()
-            self._travel_covers = (
-                self._discovered_covers()
-                if self._enable_cover_control
-                and bool(user_input.get(CONF_CONFIGURE_COVER_TRAVEL))
-                else []
-            )
+            self._travel_covers = []
             self._travel_index = 0
             # Same for climate zones: start from what is stored, walk only
             # the zones the gateway has discovered, and only when asked to.
@@ -580,13 +563,54 @@ class OneControlOptionsFlow(OptionsFlow):
                 else []
             )
             self._zone_index = 0
+            if self._enable_timed:
+                return await self.async_step_timing()
+            return await self._after_travel()
+
+        return self.async_show_form(
+            step_id="init",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(CONF_ENABLE_TIMED_COVER_CONTROL, default=timed): bool,
+                    vol.Required(CONF_ENABLE_HOLD_COVER_CONTROL, default=hold): bool,
+                    vol.Required(CONF_CONFIGURE_CLIMATE_ZONES, default=False): bool,
+                }
+            ),
+        )
+
+    async def async_step_timing(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Timing control: the fallback travel time and per-cover travel times."""
+        current = self.config_entry.options
+        if user_input is not None:
+            self._fallback_travel = float(user_input[CONF_COVER_SAFETY_TIMEOUT])
+            self._travel_covers = (
+                self._discovered_covers()
+                if user_input.get(CONF_CONFIGURE_COVER_TRAVEL)
+                else []
+            )
+            self._travel_index = 0
             if self._travel_covers:
                 return await self.async_step_travel()
             return await self._after_travel()
 
         return self.async_show_form(
-            step_id="init",
-            data_schema=_schema(),
+            step_id="timing",
+            data_schema=vol.Schema(
+                {
+                    vol.Required(
+                        CONF_COVER_SAFETY_TIMEOUT,
+                        default=current.get(
+                            CONF_COVER_SAFETY_TIMEOUT, DEFAULT_COVER_SAFETY_TIMEOUT
+                        ),
+                    ): vol.All(vol.Coerce(float), vol.Range(min=1.0, max=60.0)),
+                    vol.Required(
+                        CONF_CONFIGURE_COVER_TRAVEL,
+                        default=bool(current.get(CONF_COVER_TRAVEL)),
+                    ): bool,
+                }
+            ),
         )
 
     async def async_step_travel(
@@ -716,9 +740,12 @@ class OneControlOptionsFlow(OptionsFlow):
         """
         options = {
             **self.config_entry.options,
-            CONF_ENABLE_COVER_CONTROL: self._enable_cover_control,
+            CONF_ENABLE_TIMED_COVER_CONTROL: self._enable_timed,
+            CONF_ENABLE_HOLD_COVER_CONTROL: self._enable_hold,
             CONF_COVER_SAFETY_TIMEOUT: self._fallback_travel,
         }
+        # The single pre-1.0.62 switch is replaced by the two above.
+        options.pop(CONF_ENABLE_COVER_CONTROL, None)
         if self._travel_merged:
             options[CONF_COVER_TRAVEL] = self._travel_merged
         else:

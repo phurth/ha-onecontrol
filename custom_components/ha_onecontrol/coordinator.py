@@ -78,6 +78,7 @@ from .const import (
     COVER_CEILING_MAX_PAD_S,
     COVER_CEILING_CAP_S,
     COVER_HOLD_MAX_S,
+    cover_control_modes,
     COVER_START_TIMEOUT_S,
     COVER_STOP_TIMEOUT_S,
     RC_SESSION_CONFIRMED_RELEASE_S,
@@ -474,6 +475,8 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cover_travel_fallback_s: float = self._clamp_travel_time(
             entry.options.get(CONF_COVER_SAFETY_TIMEOUT, DEFAULT_COVER_SAFETY_TIMEOUT)
         )
+        # Which cover control paths the user opted into (see const.cover_control_modes).
+        self.cover_timed_enabled, self.cover_hold_enabled = cover_control_modes(entry.options)
         # Per-cover travel-time overrides: {"tt:dd": {"extend": float, "retract": float}}.
         self._cover_travel_overrides: dict[str, dict[str, float]] = self._parse_cover_travel_overrides(
             entry.options.get(CONF_COVER_TRAVEL)

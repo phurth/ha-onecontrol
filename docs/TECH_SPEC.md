@@ -390,6 +390,11 @@ deadline) and `_cover_hold_direction[key]`:
   labelled `hold-released`. A hold run ignores the travel time (a STOP at travel time
   followed by the next hold call would restart the motor through a new REMOTE_CONTROL
   session, pausing it ~1–2 s on V1); `COVER_HOLD_MAX_S` (120 s) replaces the derived ceiling.
+- **Opt-in paths (options):** `enable_timed_cover_control` (standard open/close, travel time) and
+  `enable_hold_cover_control` (`hold_cover` action registered, cards usable), both off by default; the cover
+  platform loads when either is on. Hold-only covers report `supported_features = STOP` and refuse
+  open/close. The pre-1.0.62 `enable_cover_control` reads as timed-only and is dropped on the next save.
+  Travel times sit on the `timing` options step, shown only when timed control is on.
 - **STOP and sessions (V1):** a STOP for a running cover is written on the session that run
   already holds, and the run's teardown then releases it; a STOP with nothing running opens a
   session, writes STOP and releases it at once. Leaving a STOP-only session open for the idle

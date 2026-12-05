@@ -130,7 +130,7 @@ def test_page_hidden_releases(page) -> None:
 def test_disabled_without_cover_control(page) -> None:
     page.evaluate("mount({entity: 'cover.awning'}, {noService: true})")
     assert page.evaluate("[...card.shadowRoot.querySelectorAll('button')].every(b => b.disabled)")
-    assert "Turn on cover control" in page.evaluate("card.shadowRoot.querySelector('.hint').textContent")
+    assert "Turn on hold-to-run cover control" in page.evaluate("card.shadowRoot.querySelector('.hint').textContent")
 
 
 def test_stop_button(page) -> None:

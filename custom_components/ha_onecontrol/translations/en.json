@@ -52,12 +52,19 @@
     "step": {
       "init": {
         "title": "OneControl Options",
-        "description": "Motor control of awnings and slides is **disabled by default**.\n\nThe awning and slide are driven by H-bridge motors with no limit switches and no automatic supervision. Enabling cover control lets Home Assistant open, close and stop them, but a stuck button or a dropped connection could keep a motor running and damage the awning or slide.\n\n**Travel time** is how long one open/close press runs the motor. Set a fallback here and, if this coach has more than one cover, tick the box to set a per-cover value for each. A failsafe safety stop is derived from the travel time and applied automatically, so a dropped stop command cannot leave a motor running indefinitely.\n\nOnly enable cover control if you understand and accept the risk.\n\n**Climate zones:** to choose which modes and heat-source presets a zone offers, or how low or high its setpoint can go, tick the last box.",
+        "description": "**Awning and slide (cover) control is off by default, and every part of it is opt-in.**\n\nThe awnings and slides are driven by H-bridge motors with no limit switches and no automatic supervision. Any way of moving them from Home Assistant can damage an awning or slide, through an obstruction, over-extension or a run that doesn't stop when it should. Only turn on cover control if you understand and accept that risk.\n\nThere are two separate ways Home Assistant can move a cover. Turn on either, both or neither:\n\n- **Timed open/close** — Home Assistant's standard cover controls (the open/close buttons in a cover's dialog, cover cards, voice assistants, automations). One command runs the motor for the cover's travel time, then stops it, even if nothing else follows. Travel times are set on the next page.\n- **Hold-to-run** — the `ha_onecontrol.hold_cover` action, used by the OneControl cover cards and by automations driven by a held button. The motor runs only while hold signals keep arriving and stops within about a second after they stop (button released, app closed, connection lost). It does not require anyone to be watching the cover: a remote dashboard or an automation can keep it running.\n\nWith either one on, the covers appear as entities and can always be stopped. With both off, covers are shown as state-only sensors.\n\n**Climate zones:** to choose which modes and heat-source presets a zone offers, or how low or high its setpoint can go, tick the last box.",
         "data": {
-          "enable_cover_control": "Enable awning/slide (cover) control",
-          "cover_safety_timeout": "Cover travel time, fallback (seconds)",
-          "configure_cover_travel": "Set a travel time for each cover",
+          "enable_timed_cover_control": "Enable timed open/close (standard cover controls run for a travel time)",
+          "enable_hold_cover_control": "Enable hold-to-run (cover moves only while held)",
           "configure_climate_zones": "Set modes, setpoint limits and heat sources for each climate zone"
+        }
+      },
+      "timing": {
+        "title": "Timing Control",
+        "description": "Timed open/close runs the motor for a **travel time** per command. Set a fallback here, and tick the box to set separate extend and retract times for each cover.\n\nA failsafe stop is derived from the travel time and applied automatically, so a lost stop command can't leave a motor running indefinitely. Hold-to-run doesn't use these times: it runs while held, up to a fixed limit.",
+        "data": {
+          "cover_safety_timeout": "Travel time, fallback (seconds)",
+          "configure_cover_travel": "Set a travel time for each cover"
         }
       },
       "travel": {
