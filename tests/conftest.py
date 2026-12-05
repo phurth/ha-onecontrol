@@ -64,6 +64,7 @@ for _name in [
     "homeassistant.helpers.entity_registry",
     "homeassistant.helpers.entity_platform",
     "homeassistant.components",
+    "homeassistant.loader",
     "homeassistant.components.bluetooth",
     "homeassistant.components.sensor",
     "homeassistant.components.number",

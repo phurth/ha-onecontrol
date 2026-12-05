@@ -372,6 +372,54 @@ Added (2026-09-03) after a runaway awning event; reshaped (2026-10-04) to split
 travel time from the derived ceiling per multi-cover review feedback; travel
 clock and bounded failsafe (2026-10-25) after multi-cover rig testing.
 
+### Hold-to-run (`ha_onecontrol.hold_cover`)
+
+Entity action on covers (registered by the cover platform, so only when cover
+control is enabled): `direction` (open/close), `window` (0.3–5 s, default 1).
+`coordinator.async_cover_hold` keeps `_cover_hold_until[key]` (monotonic
+deadline) and `_cover_hold_direction[key]`:
+
+- First call (or a direction change): set the deadline and start the normal
+  repeater via `async_cover(..., hold=True)`. `_cover_hold_starting` marks the
+  start in progress (the CAN session can take ~3.5 s before the repeater
+  exists), so repeats arriving meanwhile only extend the deadline.
+- Repeats in the same direction while the repeater runs: only push the deadline.
+- Both repeaters check `_cover_hold_expired` each pass (phase 1 before each
+  attempt **and again right before the first COMMAND**, since session setup can
+  outlast a short tap; phase 2 before the travel check) and send a bounded STOP
+  labelled `hold-released`. A hold run ignores the travel time (a STOP at travel time
+  followed by the next hold call would restart the motor through a new REMOTE_CONTROL
+  session, pausing it ~1–2 s on V1); `COVER_HOLD_MAX_S` (120 s) replaces the derived ceiling.
+- **STOP and sessions (V1):** a STOP for a running cover is written on the session that run
+  already holds, and the run's teardown then releases it; a STOP with nothing running opens a
+  session, writes STOP and releases it at once. Leaving a STOP-only session open for the idle
+  janitor (2 s) made the next press get seed BUSY, fall back to the gateway's auto-session
+  wrapper and then lose it (termination 0x0F) when the explicit session opened: a slow start
+  and a ~1 s pause just after the motor started.
+- Any non-hold `async_cover` call (open/close/stop) and the repeater's own exit
+  leave hold mode (`_clear_cover_hold`).
+
+Designed for Home Assistant 2026.12's `button.held` trigger with
+`options.interval` (repeats while a physical button is held; HA caps repeats at
+30 s): the motor runs only while repeats arrive, like the panel's press-and-hold,
+and a lost `button.hold_ended` can't leave it running beyond `window`.
+
+### Awning/slide dashboard card (`frontend/onecontrol-cover-card.js`)
+
+Plain JS custom element (no build step, no dependencies), served by `card.py` from
+`/ha_onecontrol/onecontrol-cover-card.js` (`StaticPathConfig`) and added with
+`frontend.add_extra_js_url(...?v=<integration version>)`. Registered once per run, from
+`async_setup_entry`, only when an entry has cover control enabled; manifest depends on
+`http` and `frontend`. While Extend/Retract is held (pointerdown; `touch-action: none`)
+it calls `hold_cover` at once and every `interval` ms; pointerup / pointercancel /
+pointerleave / lostpointercapture, `visibilitychange` (hidden), window `blur`, button
+blur, key up, or `max_hold` release it and send `cover.stop_cover`. Optional
+`hold_delay` before motion; no tap action (button-card's `tap_action` default `toggle`
+would fully open a cover). Buttons are disabled when the entity is unavailable or
+`ha_onecontrol.hold_cover` is missing (cover control off). Tests:
+`tests/test_cover_card_browser.py` (headless Chromium, skipped without Playwright) and
+`tests/test_cover_card_registration.py`.
+
 ### Releasing sessions: the panel must get the device back
 
 A REMOTE_CONTROL session belongs to whoever opened it until it is explicitly

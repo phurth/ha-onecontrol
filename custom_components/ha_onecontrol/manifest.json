@@ -20,7 +20,9 @@
   ],
   "config_flow": true,
   "dependencies": [
-    "bluetooth_adapters"
+    "bluetooth_adapters",
+    "frontend",
+    "http"
   ],
   "documentation": "https://github.com/phurth/ha-onecontrol",
   "integration_type": "device",
@@ -31,5 +33,5 @@
     "bleak-retry-connector>=3.1.0",
     "ha-ble-pinning>=0.1.0,<1"
   ],
-  "version": "1.0.61"
+  "version": "1.0.62b7"
 }
