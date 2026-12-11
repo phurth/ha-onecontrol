@@ -113,7 +113,7 @@
   "issues": {
     "connect_press_needed": {
       "title": "Press Connect on the OneControl panel ({name})",
-      "description": "The gateway keeps refusing the connection with \"Insufficient authentication\": its pairing with Home Assistant, or with the Bluetooth proxy carrying the connection, is gone. The gateway accepts a new pairing only while Connect is pressed.\n\nPress **Connect** on the OneControl wall panel. The integration connects as soon as the gateway shows that pairing is open, and otherwise tries every {retry} seconds, so if the panel's pairing window is short you may need to press Connect again. This notice clears itself once the gateway accepts the connection."
+      "description": "The gateway keeps refusing the connection because the link is not encrypted (\"Insufficient authentication\" or \"Insufficient encryption\"): its pairing with Home Assistant, or with the Bluetooth proxy carrying the connection, is gone. The gateway accepts a new pairing only while Connect is pressed.\n\nPress **Connect** on the OneControl wall panel. The integration connects as soon as the gateway shows that pairing is open, and otherwise tries every {retry} seconds, so if the panel's pairing window is short you may need to press Connect again. This notice clears itself once the gateway accepts the connection."
     }
   }
 }

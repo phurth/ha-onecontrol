@@ -483,3 +483,44 @@ def test_unload_removes_the_watch_and_issue(ir, bt) -> None:
 
     bt.unsub.assert_called_once()
     ir.async_delete_issue.assert_called_once()
+
+
+# ── Which GATT errors mean "encrypt the link first" ───────────────────
+
+
+@pytest.mark.parametrize(
+    ("message", "expected"),
+    [
+        ("Bluetooth GATT Error address=X handle=58 error=5 description=Insufficient authentication", True),
+        # Issue #24 beta: the gateway answers 15 through an ESPHome proxy.
+        ("Bluetooth GATT Error address=X handle=45 error=15 description=Insufficient encryption", True),
+        ("ATT error: 0x0f", True),
+        ("ATT error: 0x05", True),
+        ("Bluetooth GATT Error address=X handle=45 error=133 description=Error", False),
+        ("Bluetooth GATT Error address=X handle=45 error=52", False),
+        ("Bluetooth GATT Error address=X handle=45 error=150", False),
+        ("Not connected", False),
+    ],
+)
+def test_encryption_required_errors(message, expected) -> None:
+    assert coordinator_module._is_insufficient_auth(BleakError(message)) is expected
+
+
+def test_step1_pairs_on_insufficient_encryption_too() -> None:
+    coordinator = _coordinator(_proxy_pair_skipped=True, connection_source=PROXY)
+    coordinator.async_set_updated_data = MagicMock()
+    coordinator._build_data = MagicMock(return_value={})
+    client = _Client(
+        reads=[
+            BleakError(
+                "Bluetooth GATT Error address=AA:BB:CC:DD:EE:24 handle=45 "
+                "error=15 description=Insufficient encryption"
+            ),
+            b"Unlocked",
+        ]
+    )
+
+    asyncio.run(coordinator._authenticate_step1(client))
+
+    assert client.pair_calls == 1
+    assert coordinator._authenticated

@@ -160,14 +160,21 @@ from .protocol.tea import (
 _LOGGER = logging.getLogger(__name__)
 
 
-def _is_insufficient_auth(exc: Exception) -> bool:
-    """True when a GATT error means "this link must be encrypted" (ATT 0x05)."""
-    text = str(exc).lower()
-    return (
-        "insufficient authentication" in text
-        or "error=5" in text
-        or "att error: 0x05" in text
-    )
+_ENCRYPTION_REQUIRED_RE = re.compile(
+    r"insufficient (authentication|encryption)"
+    r"|\berror=(5|15)\b"
+    r"|att error: 0x0[5f]\b"
+)
+
+
+def _is_insufficient_auth(exc: BaseException) -> bool:
+    """True when a GATT error means "this link must be encrypted".
+
+    ATT 0x05 (insufficient authentication) or 0x0F (insufficient encryption).
+    Gateways differ in which one they answer an unencrypted read with: issue
+    #24's push-to-pair gateway answers 15 through an ESPHome proxy.
+    """
+    return bool(_ENCRYPTION_REQUIRED_RE.search(str(exc).lower()))
 
 
 def _normalize_source(source: str) -> str:
@@ -2859,8 +2866,8 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Stop retrying fast and ask the user to press Connect."""
         self._awaiting_connect_press = True
         _LOGGER.warning(
-            "%s refused %d connection attempts in a row with insufficient "
-            "authentication: its pairing is gone and it accepts a new one only "
+            "%s refused %d connection attempts in a row because the link is not "
+            "encrypted: its pairing is gone and it accepts a new one only "
             "while Connect is pressed on the OneControl panel.  Retrying every "
             "%.0fs, and at once when the gateway advertises that pairing is open",
             self.address, self._auth_refusals, _AWAITING_CONNECT_RETRY_S,
