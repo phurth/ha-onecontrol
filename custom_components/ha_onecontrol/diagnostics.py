@@ -77,6 +77,13 @@ async def async_get_config_entry_diagnostics(
             "pinning_active": coordinator.pinning_active,
             "fallback_source": coordinator.fallback_source,
             "connected_through": coordinator.connection_source,
+            "connected_through_proxy": getattr(coordinator, "_link_via_proxy", None),
+            # Push-to-pair: attempts refused with insufficient authentication,
+            # and whether it is waiting for Connect on the panel (issue #24).
+            "auth_refusals": getattr(coordinator, "_auth_refusals", None),
+            "awaiting_connect_press": getattr(
+                coordinator, "_awaiting_connect_press", None
+            ),
         },
         "consecutive_reconnect_failures": coordinator._consecutive_failures,
         "pending_metadata_cmdids": len(coordinator._pending_metadata_cmdids),

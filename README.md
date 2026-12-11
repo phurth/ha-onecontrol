@@ -109,7 +109,9 @@ The gateway device gets a diagnostic **Bonded Adapter** sensor (for gateways tha
 
 ESPHome proxies forward GATT operations but do not relay BLE passkey/pairing events back to the HA host. The passkey exchange must happen on the device with the BLE radio, which is the ESP32 — but the ESP32 has no way to receive the PIN from HA during a live pairing attempt.
 
-**Push-to-Pair gateways work normally through ESPHome proxies.** Only PIN gateways are affected.
+**Push-to-Pair gateways work normally through ESPHome proxies.** Only PIN gateways are affected. A Push-to-Pair gateway pairs with the proxy itself (no passkey needed), and the proxy keeps that pairing in its own flash. Once the proxy has logged in, the integration reuses that pairing on later connects instead of pairing again each time.
+
+If the pairing is lost anyway, the gateway refuses every connection with "Insufficient authentication" and accepts a new pairing only while **Connect** is pressed. After a few refusals in a row the integration stops retrying every few seconds, raises a repair notice under **Settings → System → Repairs** asking you to press Connect on the panel, and connects as soon as the gateway shows its pairing window is open (otherwise it tries every 30 seconds). The notice clears itself once the gateway accepts the connection.
 
 ### Experimental: pre-bond the ESP32 to the gateway
 

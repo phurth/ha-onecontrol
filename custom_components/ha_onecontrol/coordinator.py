@@ -33,6 +33,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import entity_registry as er
+from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .helpers import is_valid_device_id
@@ -111,6 +112,7 @@ from .const import (
     UNLOCK_STATUS_CHAR_UUID,
     UNLOCK_VERIFY_DELAY,
 )
+from .protocol.advertisement import parse_gateway_advertisement
 from .protocol.cobs import CobsByteDecoder, cobs_encode
 from .protocol.commands import CommandBuilder
 from .protocol.ids_can_wire import (
@@ -238,6 +240,18 @@ _FINISH_CONNECT_TIMEOUT_S = 90.0
 # is dropped and retried; nothing else would notice it (the heartbeat only
 # starts once the gateway has answered).
 _FIRST_FRAME_TIMEOUT_S = 60.0
+# Push-to-pair gateways: connect attempts in a row that end with the gateway
+# refusing an unencrypted link (ATT error 5) after pairing was tried.  The
+# gateway only accepts a new pairing while Connect is pressed, so past this
+# the coordinator stops retrying fast and raises a repair issue instead.
+_AUTH_REFUSALS_BEFORE_REPAIR = 6
+# While waiting for Connect: one attempt this often, plus one as soon as the
+# advertisement shows the pairing window open.  Rapid pairing attempts only
+# get "repeated attempts" (SMP reason 86) back from the gateway.
+_AWAITING_CONNECT_RETRY_S = 30.0
+# Lower bound between connects triggered by pairing-open advertisements.
+_PAIRING_ADV_TRIGGER_MIN_INTERVAL_S = 10.0
+ISSUE_CONNECT_PRESS_NEEDED = "connect_press_needed"
 
 # Seconds to wait after metadata loads before seeding entities for silent
 # (always-off) devices.  Lets the initial BLE event burst settle first.
@@ -535,6 +549,29 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # could not take it.  That says nothing about the bond itself, so it
         # must not count toward stale-bond removal.
         self._pin_refused = False
+        # Issue #24 — push-to-pair through an ESPHome proxy.  A proxy keeps its
+        # own bond (in its flash), invisible to BlueZ.
+        self._local_adapter_macs: frozenset[str] = frozenset()
+        # The current link goes through a proxy rather than a local adapter.
+        self._link_via_proxy = False
+        # pair() was skipped because the proxy already holds the bond; Step 1
+        # pairs once only if the gateway then asks for an encrypted link.
+        self._proxy_pair_skipped = False
+        # pair() was skipped on this attempt (stays set through Step 1).
+        self._pair_skipped_this_attempt = False
+        # An attempt that skipped pair() failed: pair as before until the
+        # next successful authentication, in case this gateway does not
+        # encrypt the link on its own before dropping it.
+        self._proxy_skip_suspended = False
+        # This attempt reached MyRvLink Step 1 (not the CAN-BLE path), so an
+        # insufficient-authentication failure is the gateway refusing pairing.
+        self._attempt_reached_step1 = False
+        # Consecutive attempts refused with insufficient authentication.
+        self._auth_refusals = 0
+        # Pairing is gone; waiting for the user to press Connect on the panel.
+        self._awaiting_connect_press = False
+        self._pairing_adv_unsub: Callable[[], None] | None = None
+        self._pairing_adv_last_trigger = 0.0
 
         self._client: BleakClient | None = None
         self._decoder = CobsByteDecoder(use_crc=True)
@@ -2578,6 +2615,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._stop_heartbeat()
         self._cancel_startup_bootstrap()
         self._cancel_reconnect()
+        self._stop_pairing_adv_watch()
+        if self._awaiting_connect_press:
+            self._delete_connect_press_issue()
         self._stop_rc_session_janitor()
         # Hand back any session we still own BEFORE the link goes: the device
         # keeps a session after a disconnect, so unloading or reloading the
@@ -2596,7 +2636,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _do_connect(self) -> None:
         """Internal connect routine with retry logic."""
-        max_attempts = 3
+        # Waiting for Connect: one attempt per round.  More would only collect
+        # "repeated attempts" refusals from the gateway.
+        max_attempts = 1 if self._awaiting_connect_press else 3
         last_exc: Exception | None = None
         for attempt in range(1, max_attempts + 1):
             if self._closed:
@@ -2604,6 +2646,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             try:
                 await self._try_connect(attempt)
                 self._pin_refused = False
+                if self._authenticated:
+                    self._proxy_skip_suspended = False
+                    self._clear_auth_refusals()
                 return
             except Exception as exc:
                 last_exc = exc
@@ -2611,6 +2656,14 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "Connection attempt %d/%d failed: %s",
                     attempt, max_attempts, exc,
                 )
+                self._note_auth_refusal(exc)
+                if self._pair_skipped_this_attempt and not self._proxy_skip_suspended:
+                    self._proxy_skip_suspended = True
+                    _LOGGER.info(
+                        "Attempt without pair() through proxy %s failed — "
+                        "pairing on the next attempts",
+                        self._current_connect_source,
+                    )
                 if self._client:
                     try:
                         await asyncio.wait_for(
@@ -2622,6 +2675,8 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self._connected = False
                 self._authenticated = False
 
+                if self._awaiting_connect_press:
+                    break
                 if attempt < max_attempts:
                     delay = 3 * attempt
                     _LOGGER.info("Retrying in %ds...", delay)
@@ -2644,6 +2699,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 "will retry: %s",
                 self.address, last_exc,
             )
+            raise last_exc
+
+        # The gateway refuses pairing until Connect is pressed; no other path
+        # (stale-bond removal, direct adapters) can get past that.
+        if self._awaiting_connect_press:
             raise last_exc
 
         # Stale bond detection: if BlueZ reported "already bonded" at any point
@@ -2745,6 +2805,159 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # All paths exhausted
         raise last_exc
 
+    # ------------------------------------------------------------------
+    # Push-to-pair over a proxy: bond reuse and lost pairing (issue #24)
+    # ------------------------------------------------------------------
+
+    def _proxy_holds_bond(self) -> bool:
+        """True when the link goes through a proxy that authenticated before.
+
+        The stored bonded source is written only after a successful
+        authentication, so a proxy there holds a working bond.
+        """
+        if (
+            not self._link_via_proxy
+            or not self.connection_source
+            or self._proxy_skip_suspended
+        ):
+            return False
+        stored = self.entry.options.get(CONF_BONDED_SOURCE)
+        return bool(stored) and _normalize_source(stored) == _normalize_source(
+            self.connection_source
+        )
+
+    def _note_auth_refusal(self, exc: BaseException) -> None:
+        """Count an attempt the gateway refused with insufficient authentication.
+
+        Only push-to-pair MyRvLink gateways, and only attempts that reached
+        Step 1: PIN gateways have their own bond recovery, and CAN-BLE gateways
+        authenticate at the CAN layer, where error 5 has other causes (such as
+        a proxy taking over from a missing local adapter).  Other failures
+        (timeouts, no free slot) say nothing about the pairing and neither
+        count nor reset the tally.
+        """
+        if (
+            self.is_pin_gateway
+            or self.is_x180t_gateway
+            or self._can_ble_confirmed
+            or not self._attempt_reached_step1
+            or not _is_insufficient_auth(exc)
+        ):
+            return
+        self._auth_refusals += 1
+        if (
+            self._auth_refusals >= _AUTH_REFUSALS_BEFORE_REPAIR
+            and not self._awaiting_connect_press
+        ):
+            self._enter_awaiting_connect_press()
+
+    @property
+    def _connect_press_issue_id(self) -> str:
+        return f"{ISSUE_CONNECT_PRESS_NEEDED}_{self.entry.entry_id}"
+
+    def _enter_awaiting_connect_press(self) -> None:
+        """Stop retrying fast and ask the user to press Connect."""
+        self._awaiting_connect_press = True
+        _LOGGER.warning(
+            "%s refused %d connection attempts in a row with insufficient "
+            "authentication: its pairing is gone and it accepts a new one only "
+            "while Connect is pressed on the OneControl panel.  Retrying every "
+            "%.0fs, and at once when the gateway advertises that pairing is open",
+            self.address, self._auth_refusals, _AWAITING_CONNECT_RETRY_S,
+        )
+        try:
+            ir.async_create_issue(
+                self.hass,
+                DOMAIN,
+                self._connect_press_issue_id,
+                is_fixable=False,
+                is_persistent=False,
+                severity=ir.IssueSeverity.ERROR,
+                translation_key=ISSUE_CONNECT_PRESS_NEEDED,
+                translation_placeholders={
+                    "name": self.entry.title,
+                    "retry": f"{_AWAITING_CONNECT_RETRY_S:.0f}",
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Could not raise the Connect repair issue: %s", exc)
+        self._start_pairing_adv_watch()
+
+    def _clear_auth_refusals(self) -> None:
+        """Reset after a successful authentication; clear the repair issue."""
+        self._auth_refusals = 0
+        if not self._awaiting_connect_press:
+            return
+        self._awaiting_connect_press = False
+        _LOGGER.info("%s accepted the connection again — pairing restored", self.address)
+        self._delete_connect_press_issue()
+        self._stop_pairing_adv_watch()
+
+    def _delete_connect_press_issue(self) -> None:
+        try:
+            ir.async_delete_issue(self.hass, DOMAIN, self._connect_press_issue_id)
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Could not delete the Connect repair issue: %s", exc)
+
+    def _start_pairing_adv_watch(self) -> None:
+        """Watch advertisements for the pairing window opening (Connect pressed)."""
+        if self._pairing_adv_unsub is not None:
+            return
+        try:
+            self._pairing_adv_unsub = bluetooth.async_register_callback(
+                self.hass,
+                self._on_pairing_advertisement,
+                # connectable=False: hear the advertisement from any scanner.
+                bluetooth.BluetoothCallbackMatcher(
+                    address=self.address, connectable=False
+                ),
+                bluetooth.BluetoothScanningMode.PASSIVE,
+            )
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.debug("Could not watch advertisements for %s: %s", self.address, exc)
+
+    def _stop_pairing_adv_watch(self) -> None:
+        unsub, self._pairing_adv_unsub = self._pairing_adv_unsub, None
+        if unsub is not None:
+            unsub()
+
+    @callback
+    def _on_pairing_advertisement(self, service_info: Any, change: Any) -> None:
+        """Connect at once when the gateway advertises that pairing is open."""
+        if self._closed or self._connected or not self._awaiting_connect_press:
+            return
+        try:
+            capabilities = parse_gateway_advertisement(
+                service_info.manufacturer_data, service_info.service_uuids
+            )
+        except Exception:  # noqa: BLE001
+            return
+        if not capabilities.pairing_enabled:
+            return
+        now = time.monotonic()
+        if (
+            now - self._pairing_adv_last_trigger < _PAIRING_ADV_TRIGGER_MIN_INTERVAL_S
+            or self._connect_lock.locked()
+        ):
+            return
+        self._pairing_adv_last_trigger = now
+        _LOGGER.info(
+            "%s advertises that pairing is open (Connect pressed) — connecting now",
+            self.address,
+        )
+        self._cancel_reconnect()
+        self.hass.async_create_task(self._connect_after_connect_press())
+
+    async def _connect_after_connect_press(self) -> None:
+        try:
+            await self.async_connect()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Connect after the pairing window opened failed: %s", exc)
+            self._schedule_reconnect()
+            return
+        if self._authenticated:
+            self._consecutive_failures = 0
+
     @property
     def is_pin_gateway(self) -> bool:
         """True if this gateway uses PIN-based BLE pairing."""
@@ -2780,6 +2993,10 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         device = None
         self._current_connect_source = None
         self._connect_adapter = None
+        self._link_via_proxy = False
+        self._proxy_pair_skipped = False
+        self._pair_skipped_this_attempt = False
+        self._attempt_reached_step1 = False
         bonded_source: str | None = self.entry.options.get(CONF_BONDED_SOURCE)
 
         candidates_known = True
@@ -2798,6 +3015,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         bonded_macs = set(bonded_paths)
         locally_bonded = bool(bonded_macs)
         local_macs = await async_get_local_adapter_macs()
+        self._local_adapter_macs = frozenset(_normalize_source(m) for m in local_macs)
         candidate_sources = [c.scanner.source for c in candidates]
         _LOGGER.debug(
             "Bond check %s: locally_bonded=%s bonded_macs=%s local_macs=%s "
@@ -3108,6 +3326,13 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # actually carries the link (none for a proxy).
             self._connect_adapter = path.source if path.device_path else None
         self.connection_source = path.source
+        # A proxy link has a scanner source but no BlueZ device object.  When
+        # the path cannot be read, assume a local link (the old behaviour).
+        self._link_via_proxy = bool(
+            path.source
+            and path.device_path is None
+            and _normalize_source(path.source) not in self._local_adapter_macs
+        )
         if not self._pinned_sources:
             _LOGGER.debug("Connected to %s through %s", self.address, path.describe())
             return
@@ -3167,6 +3392,10 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "Direct connecting to OneControl %s via %s (method=%s, scanning first)",
             self.address, adapter, self._pairing_method,
         )
+        self._link_via_proxy = False
+        self._proxy_pair_skipped = False
+        self._pair_skipped_this_attempt = False
+        self._attempt_reached_step1 = False
 
         ble_device = None
         scanner = BleakScanner(adapter=adapter)
@@ -3283,6 +3512,19 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     "PushButton %s — skipping BLE pair(); D-Bus pairing already succeeded",
                     self.address,
                 )
+            elif not self.is_x180t_gateway and self._proxy_holds_bond():
+                # The proxy authenticated this gateway before, so it holds the
+                # bond.  Asking it to pair again on every connect is what can
+                # hang (30 s) and leave the bond unusable (issue #24); the link
+                # encrypts with the stored key instead.  Step 1 still pairs
+                # once if the gateway answers "insufficient authentication".
+                self._proxy_pair_skipped = True
+                self._pair_skipped_this_attempt = True
+                _LOGGER.info(
+                    "PushButton %s through proxy %s, which holds the bond — "
+                    "skipping pair()",
+                    self.address, self.connection_source,
+                )
             else:
                 try:
                     if self.is_x180t_gateway:
@@ -3301,7 +3543,16 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     if hasattr(client, "pair"):
                         paired = await client.pair()
                         _LOGGER.info("BLE pair() result: %s", paired)
-                        if not paired:
+                        if not paired and self._link_via_proxy:
+                            # The bond lives on the proxy, where BlueZ cannot
+                            # see it; an already-bonded proxy reports False
+                            # here and the link still authenticates.
+                            _LOGGER.info(
+                                "BLE pair() through proxy %s returned %s — "
+                                "continuing (a proxy keeps its own bond)",
+                                self.connection_source, paired,
+                            )
+                        elif not paired:
                             # Check if BlueZ reports bonded despite pair() returning False
                             if await async_is_locally_bonded(
                                 self.address, self._connect_adapter
@@ -3486,6 +3737,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._authenticate_can_ble(client)
         else:
             # ── Step 1: Data Service Auth ─────────────────────────────────
+            self._attempt_reached_step1 = True
             await self._authenticate_step1(client)
 
             await asyncio.sleep(NOTIFICATION_ENABLE_DELAY)
@@ -5366,24 +5618,53 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         try:
             data = await client.read_gatt_char(UNLOCK_STATUS_CHAR_UUID)
         except BleakError as exc:
-            if not (self.is_pin_gateway and _is_insufficient_auth(exc)):
-                _LOGGER.warning("Step 1: failed to read UNLOCK_STATUS: %s", exc)
-                return
-            # This gateway wants an encrypted link before handing over the
-            # challenge.  Bond with the PIN and read it again.
-            _LOGGER.info(
-                "Step 1: UNLOCK_STATUS requires an encrypted link — "
-                "bonding with the gateway PIN and retrying"
-            )
-            if not await self._async_bond_with_pin(client):
-                return
-            try:
-                data = await client.read_gatt_char(UNLOCK_STATUS_CHAR_UUID)
-            except BleakError as retry_exc:
-                _LOGGER.warning(
-                    "Step 1: UNLOCK_STATUS still unreadable after bonding: %s",
-                    retry_exc,
+            if self._proxy_pair_skipped and _is_insufficient_auth(exc):
+                # pair() was skipped because the proxy holds the bond, but the
+                # link is not encrypted.  Ask the proxy to pair once: with a
+                # stored key that only encrypts; without one it pairs anew,
+                # which the gateway accepts only while Connect is pressed.
+                self._proxy_pair_skipped = False
+                _LOGGER.info(
+                    "Step 1: UNLOCK_STATUS requires an encrypted link — "
+                    "asking proxy %s to pair and retrying",
+                    self.connection_source,
                 )
+                try:
+                    paired = await client.pair()
+                except Exception as pair_exc:  # noqa: BLE001
+                    _LOGGER.warning(
+                        "Step 1: pair() through proxy %s failed: %s",
+                        self.connection_source, pair_exc,
+                    )
+                    return
+                _LOGGER.info("Step 1: pair() through proxy result: %s", paired)
+                try:
+                    data = await client.read_gatt_char(UNLOCK_STATUS_CHAR_UUID)
+                except BleakError as retry_exc:
+                    _LOGGER.warning(
+                        "Step 1: UNLOCK_STATUS still unreadable after pairing: %s",
+                        retry_exc,
+                    )
+                    return
+            elif self.is_pin_gateway and _is_insufficient_auth(exc):
+                # This gateway wants an encrypted link before handing over the
+                # challenge.  Bond with the PIN and read it again.
+                _LOGGER.info(
+                    "Step 1: UNLOCK_STATUS requires an encrypted link — "
+                    "bonding with the gateway PIN and retrying"
+                )
+                if not await self._async_bond_with_pin(client):
+                    return
+                try:
+                    data = await client.read_gatt_char(UNLOCK_STATUS_CHAR_UUID)
+                except BleakError as retry_exc:
+                    _LOGGER.warning(
+                        "Step 1: UNLOCK_STATUS still unreadable after bonding: %s",
+                        retry_exc,
+                    )
+                    return
+            else:
+                _LOGGER.warning("Step 1: failed to read UNLOCK_STATUS: %s", exc)
                 return
 
         text = data.decode("utf-8", errors="replace")
@@ -6469,7 +6750,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # For CAN BLE gateways, add extra delay on first reconnect to let BlueZ settle
         # after the disconnect. CAN BLE disconnects can leave BlueZ in "InProgress" state
         # if we reconnect too quickly.
-        if self._can_ble_confirmed and self._consecutive_failures == 0:
+        if self._awaiting_connect_press:
+            # Pairing is gone; only Connect on the panel brings it back.  Try
+            # now and then, plus at once when the pairing window opens.
+            delay = _AWAITING_CONNECT_RETRY_S
+        elif self._can_ble_confirmed and self._consecutive_failures == 0:
             delay = 0.5 if self._cover_command_tasks else 2.0  # Reduce delay when covers are active
             _LOGGER.debug(
                 "CAN BLE disconnect detected — delaying reconnect by %.1fs to allow BlueZ cleanup",
@@ -6564,7 +6849,13 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # IDS-CAN BLE gateways manage reconnection via _schedule_reconnect;
         # polling-based reconnects here would race with the backoff scheduler and cause
         # spurious entity refreshes every 5s.  Skip the connect attempt for these devices.
-        if not self._can_ble_confirmed and not self._connected:
+        # Nor while waiting for Connect: this poll runs every 5 s and would
+        # bypass the slower retry (issue #24).
+        if (
+            not self._can_ble_confirmed
+            and not self._connected
+            and not self._awaiting_connect_press
+        ):
             try:
                 await self.async_connect()
             except BleakError as exc:
