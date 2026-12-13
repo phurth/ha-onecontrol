@@ -647,7 +647,9 @@ async def pair_push_button(
         # ── Find device in BlueZ object tree ──────────────────────────
         device_path = await _find_device_path(bus, device_address, adapter)
         if not device_path:
-            _LOGGER.warning(
+            # Expected when only an ESPHome proxy hears the gateway: the
+            # connection then pairs through the proxy after connecting.
+            _LOGGER.debug(
                 "Device %s not found in BlueZ — cannot D-Bus pair",
                 device_address,
             )

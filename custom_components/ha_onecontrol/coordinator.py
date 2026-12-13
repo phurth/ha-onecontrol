@@ -2816,6 +2816,17 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     # Push-to-pair over a proxy: bond reuse and lost pairing (issue #24)
     # ------------------------------------------------------------------
 
+    def _chosen_source_is_proxy(self) -> bool:
+        """True when the source picked for this attempt is not a local adapter.
+
+        Known before connecting, unlike ``_link_via_proxy``; Home Assistant may
+        still route the link elsewhere, so use it only for logging.
+        """
+        source = self._current_connect_source
+        return bool(source) and (
+            _normalize_source(source) not in self._local_adapter_macs
+        )
+
     def _proxy_holds_bond(self) -> bool:
         """True when the link goes through a proxy that authenticated before.
 
@@ -2869,7 +2880,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "%s refused %d connection attempts in a row because the link is not "
             "encrypted: its pairing is gone and it accepts a new one only "
             "while Connect is pressed on the OneControl panel.  Retrying every "
-            "%.0fs, and at once when the gateway advertises that pairing is open",
+            "%.0fs (at once if the gateway advertises that pairing is open)",
             self.address, self._auth_refusals, _AWAITING_CONNECT_RETRY_S,
         )
         try:
@@ -3261,6 +3272,15 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 _LOGGER.info(
                     "D-Bus PushButton pairing OK for %s (bonded or already bonded)",
                     self.address,
+                )
+            elif self._chosen_source_is_proxy():
+                # Connecting through a proxy: BlueZ cannot pair over it, and
+                # the proxy pairs after connecting.  Not worth a warning on
+                # every attempt (issue #24).
+                _LOGGER.debug(
+                    "D-Bus PushButton pairing not possible for %s through %s — "
+                    "pairing after connect",
+                    self.address, self._current_connect_source,
                 )
             else:
                 _LOGGER.warning(

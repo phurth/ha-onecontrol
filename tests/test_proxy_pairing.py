@@ -524,3 +524,15 @@ def test_step1_pairs_on_insufficient_encryption_too() -> None:
 
     assert client.pair_calls == 1
     assert coordinator._authenticated
+
+
+# ── Pre-connect D-Bus pairing noise on proxy-only paths ──────────────
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [(PROXY, True), (LOCAL, False), (LOCAL.lower(), False), (None, False)],
+)
+def test_chosen_source_is_proxy(source, expected) -> None:
+    coordinator = _coordinator(_current_connect_source=source)
+    assert coordinator._chosen_source_is_proxy() is expected
