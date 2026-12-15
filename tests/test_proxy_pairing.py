@@ -19,6 +19,8 @@ from custom_components.ha_onecontrol.const import CONF_BONDED_SOURCE
 from custom_components.ha_onecontrol.coordinator import (
     _AUTH_REFUSALS_BEFORE_REPAIR,
     _AWAITING_CONNECT_RETRY_S,
+    _PAIRING_HANG_RETRY_S,
+    _PAIRING_HANG_WINDOW_S,
     OneControlCoordinator,
 )
 from custom_components.ha_onecontrol.protocol.advertisement import (
@@ -63,6 +65,7 @@ def _coordinator(**attrs: object) -> OneControlCoordinator:
         "_awaiting_connect_press": False,
         "_pairing_adv_unsub": None,
         "_pairing_adv_last_trigger": 0.0,
+        "_pairing_hang_at": 0.0,
         "_pinned_sources": frozenset(),
         "_fallback_sources": frozenset(),
         "_pinned_device_paths": frozenset(),
@@ -413,8 +416,8 @@ def test_awaiting_slows_the_reconnect_backoff() -> None:
         delays.append(delay)
 
     coordinator._reconnect_with_delay = record
-    coordinator.hass.async_create_task = MagicMock(
-        side_effect=lambda coro: asyncio.run(coro)
+    coordinator.hass.async_create_background_task = MagicMock(
+        side_effect=lambda coro, name: asyncio.run(coro)
     )
 
     coordinator._schedule_reconnect()
@@ -452,21 +455,21 @@ def test_pairing_open_advertisement_connects_at_once() -> None:
     coordinator._cancel_reconnect = MagicMock()
 
     coordinator._on_pairing_advertisement(_advert(False), None)
-    coordinator.hass.async_create_task.assert_not_called()
+    coordinator.hass.async_create_background_task.assert_not_called()
 
     coordinator._on_pairing_advertisement(_advert(True), None)
-    coordinator.hass.async_create_task.assert_called_once()
+    coordinator.hass.async_create_background_task.assert_called_once()
     coordinator._cancel_reconnect.assert_called_once()
 
     # Throttled: the flag stays set for the whole window.
     coordinator._on_pairing_advertisement(_advert(True), None)
-    coordinator.hass.async_create_task.assert_called_once()
+    coordinator.hass.async_create_background_task.assert_called_once()
 
 
 def test_pairing_advertisement_ignored_when_not_waiting() -> None:
     coordinator = _coordinator(_awaiting_connect_press=False)
     coordinator._on_pairing_advertisement(_advert(True), None)
-    coordinator.hass.async_create_task.assert_not_called()
+    coordinator.hass.async_create_background_task.assert_not_called()
 
 
 def test_unload_removes_the_watch_and_issue(ir, bt) -> None:
@@ -536,3 +539,192 @@ def test_step1_pairs_on_insufficient_encryption_too() -> None:
 def test_chosen_source_is_proxy(source, expected) -> None:
     coordinator = _coordinator(_current_connect_source=source)
     assert coordinator._chosen_source_is_proxy() is expected
+
+
+# ── Connect pressed: pairing accepted but hung (Dec 13 report) ────────
+
+
+class _HangingClient(_Client):
+    async def pair(self) -> bool:
+        self.pair_calls += 1
+        await asyncio.sleep(3600)
+        return True
+
+
+def test_proxy_pair_is_cut_short_and_recorded(monkeypatch) -> None:
+    monkeypatch.setattr(coordinator_module, "_PROXY_PAIR_TIMEOUT_S", 0.01)
+    coordinator = _coordinator(
+        _link_via_proxy=True, connection_source=PROXY, _awaiting_connect_press=True
+    )
+
+    with pytest.raises(BleakError, match="did not finish"):
+        asyncio.run(coordinator._pair(_HangingClient()))
+    assert coordinator._recent_pairing_hang()
+
+
+def test_esphome_pair_timeout_is_recorded_as_a_hang() -> None:
+    coordinator = _coordinator(_link_via_proxy=True, connection_source=PROXY)
+    client = _Client(
+        pair_exc=BleakError(
+            "Timeout waiting for BluetoothDeviceConnectionResponse, "
+            "BluetoothDevicePairingResponse after 30.0s"
+        )
+    )
+
+    with pytest.raises(BleakError):
+        asyncio.run(coordinator._pair(client))
+    assert coordinator._recent_pairing_hang()
+
+
+def test_refused_pair_is_not_a_hang() -> None:
+    coordinator = _coordinator(_link_via_proxy=True, connection_source=PROXY)
+    client = _Client(pair_exc=BleakError("Pairing failed due to error: 86"))
+
+    with pytest.raises(BleakError):
+        asyncio.run(coordinator._pair(client))
+    assert not coordinator._recent_pairing_hang()
+
+
+def test_local_pair_has_no_extra_timeout(monkeypatch) -> None:
+    monkeypatch.setattr(coordinator_module, "_PROXY_PAIR_TIMEOUT_S", 0.0)
+    coordinator = _coordinator(_link_via_proxy=False)
+    client = _Client(pair_result=True)
+
+    assert asyncio.run(coordinator._pair(client)) is True
+    assert not coordinator._recent_pairing_hang()
+
+
+def test_push_button_hang_ends_the_attempt(monkeypatch) -> None:
+    monkeypatch.setattr(coordinator_module, "NOTIFICATION_ENABLE_DELAY", 0)
+    monkeypatch.setattr(coordinator_module, "_PROXY_PAIR_TIMEOUT_S", 0.01)
+    coordinator = _coordinator(
+        _link_via_proxy=True, connection_source=PROXY, _proxy_skip_suspended=True
+    )
+    _finish_connect_stubs(coordinator)
+    step1 = MagicMock()
+
+    async def record_step1(client):
+        step1()
+
+    coordinator._authenticate_step1 = record_step1
+
+    with pytest.raises(BleakError, match="did not finish"):
+        asyncio.run(coordinator._finish_connect(_HangingClient()))
+    step1.assert_not_called()
+
+
+def test_step1_hang_ends_the_attempt(monkeypatch) -> None:
+    monkeypatch.setattr(coordinator_module, "_PROXY_PAIR_TIMEOUT_S", 0.01)
+    coordinator = _coordinator(
+        _proxy_pair_skipped=True, _link_via_proxy=True, connection_source=PROXY
+    )
+    client = _HangingClient(reads=[INSUFFICIENT])
+
+    with pytest.raises(BleakError, match="did not finish"):
+        asyncio.run(coordinator._authenticate_step1(client))
+
+
+def _scheduled_delays(coordinator: OneControlCoordinator) -> list:
+    delays = []
+
+    async def record(delay, generation):
+        delays.append(delay)
+
+    coordinator._reconnect_with_delay = record
+    coordinator.hass.async_create_background_task = MagicMock(
+        side_effect=lambda coro, name: asyncio.run(coro)
+    )
+    return delays
+
+
+def test_retry_comes_quickly_after_a_hang_while_waiting(monkeypatch) -> None:
+    coordinator = _coordinator(_awaiting_connect_press=True)
+    delays = _scheduled_delays(coordinator)
+    now = coordinator_module.time.monotonic()
+    coordinator._pairing_hang_at = now
+
+    # Both the disconnect callback and the failed attempt reschedule.
+    coordinator._schedule_reconnect()
+    coordinator._schedule_reconnect()
+    assert delays == [_PAIRING_HANG_RETRY_S, _PAIRING_HANG_RETRY_S]
+
+    coordinator._pairing_hang_at = now - _PAIRING_HANG_WINDOW_S - 1
+    coordinator._schedule_reconnect()
+    assert delays[-1] == _AWAITING_CONNECT_RETRY_S
+
+
+def test_hang_does_not_change_backoff_when_not_waiting() -> None:
+    coordinator = _coordinator(_awaiting_connect_press=False)
+    delays = _scheduled_delays(coordinator)
+    coordinator._pairing_hang_at = coordinator_module.time.monotonic()
+
+    coordinator._schedule_reconnect()
+
+    assert delays and delays[0] != _PAIRING_HANG_RETRY_S
+
+
+def test_reconnect_is_a_background_task() -> None:
+    """Home Assistant's startup must not wait on the retry loop."""
+    coordinator = _coordinator()
+
+    coordinator._schedule_reconnect()
+
+    coordinator.hass.async_create_background_task.assert_called_once()
+    coordinator.hass.async_create_task.assert_not_called()
+
+
+def _poll(coordinator: OneControlCoordinator) -> None:
+    coordinator._build_data = MagicMock(return_value={})
+    coordinator._schedule_reconnect = MagicMock()
+    asyncio.run(coordinator._async_update_data())
+
+
+def test_poll_restarts_a_broken_retry_chain_while_waiting() -> None:
+    coordinator = _coordinator(_awaiting_connect_press=True)
+    _poll(coordinator)
+    coordinator._schedule_reconnect.assert_called_once()
+
+
+def test_poll_leaves_a_pending_retry_alone() -> None:
+    pending = MagicMock()
+    pending.done.return_value = False
+    coordinator = _coordinator(_awaiting_connect_press=True, _reconnect_task=pending)
+    _poll(coordinator)
+    coordinator._schedule_reconnect.assert_not_called()
+
+
+def test_poll_leaves_an_attempt_in_flight_alone() -> None:
+    coordinator = _coordinator(_awaiting_connect_press=True)
+
+    async def run() -> None:
+        async with coordinator._connect_lock:
+            coordinator._build_data = MagicMock(return_value={})
+            coordinator._schedule_reconnect = MagicMock()
+            await coordinator._async_update_data()
+
+    asyncio.run(run())
+    coordinator._schedule_reconnect.assert_not_called()
+
+
+def test_refusal_soon_after_a_hang_still_continues(monkeypatch) -> None:
+    """Only the hang itself ends the attempt early, not the next refusal."""
+    monkeypatch.setattr(coordinator_module, "NOTIFICATION_ENABLE_DELAY", 0)
+    monkeypatch.setattr(coordinator_module.asyncio, "sleep", _no_sleep)
+    coordinator = _coordinator(
+        _link_via_proxy=True,
+        connection_source=PROXY,
+        _proxy_skip_suspended=True,
+        _pairing_hang_at=coordinator_module.time.monotonic(),
+    )
+    _finish_connect_stubs(coordinator)
+    step1 = MagicMock()
+
+    async def record_step1(client):
+        step1()
+
+    coordinator._authenticate_step1 = record_step1
+    client = _Client(pair_exc=BleakError("Pairing failed due to error: 86"))
+
+    asyncio.run(coordinator._finish_connect(client))
+
+    step1.assert_called_once()

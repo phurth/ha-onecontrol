@@ -77,6 +77,7 @@ def _coordinator(**attrs: object) -> OneControlCoordinator:
         "_proxy_skip_suspended": False,
         "_attempt_reached_step1": False,
         "_awaiting_connect_press": False,
+        "_pairing_hang_at": 0.0,
         "connection_source": None,
         "fallback_source": None,
         "bonded_adapters": {},

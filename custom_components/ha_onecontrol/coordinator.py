@@ -258,7 +258,22 @@ _AUTH_REFUSALS_BEFORE_REPAIR = 6
 _AWAITING_CONNECT_RETRY_S = 30.0
 # Lower bound between connects triggered by pairing-open advertisements.
 _PAIRING_ADV_TRIGGER_MIN_INTERVAL_S = 10.0
+# pair() through a proxy normally finishes in about a second.  One that runs
+# longer has hung: the gateway accepted the pairing (so Connect is pressed)
+# but never finished it, and the proxy would wait 30 s before giving up.  Cut
+# it short so the retry still lands inside the gateway's Connect window.
+_PROXY_PAIR_TIMEOUT_S = 15.0
+# While waiting for Connect, the retry after such a hang comes this soon
+# instead of after _AWAITING_CONNECT_RETRY_S; a hang shows the window is open.
+_PAIRING_HANG_RETRY_S = 3.0
+# How long after a hang the quick retry still applies (both the disconnect
+# callback and the failed attempt schedule a reconnect).
+_PAIRING_HANG_WINDOW_S = 20.0
 ISSUE_CONNECT_PRESS_NEEDED = "connect_press_needed"
+
+
+class _PairingHang(BleakError):
+    """pair() through a proxy was accepted by the gateway but never finished."""
 
 # Seconds to wait after metadata loads before seeding entities for silent
 # (always-off) devices.  Lets the initial BLE event burst settle first.
@@ -579,6 +594,8 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._awaiting_connect_press = False
         self._pairing_adv_unsub: Callable[[], None] | None = None
         self._pairing_adv_last_trigger = 0.0
+        # monotonic time of the last pair() through a proxy that hung
+        self._pairing_hang_at = 0.0
 
         self._client: BleakClient | None = None
         self._decoder = CobsByteDecoder(use_crc=True)
@@ -2844,6 +2861,48 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.connection_source
         )
 
+    async def _pair(self, client: BleakClient) -> bool:
+        """client.pair(), cut short through a proxy when the gateway hangs.
+
+        A hang (Connect pressed, pairing accepted but never finished) is
+        recorded so that, while waiting for Connect, the next attempt comes
+        within seconds instead of after the usual retry interval, and raised
+        so the attempt ends now rather than reading from a half-paired link.
+        """
+        if not self._link_via_proxy:
+            return await client.pair()
+        try:
+            async with asyncio.timeout(_PROXY_PAIR_TIMEOUT_S):
+                return await client.pair()
+        except TimeoutError as exc:
+            self._note_pairing_hang()
+            raise _PairingHang(
+                f"pair() through proxy {self.connection_source} did not finish "
+                f"within {_PROXY_PAIR_TIMEOUT_S:.0f}s: the gateway accepted "
+                "pairing but did not complete it"
+            ) from exc
+        except BleakError as exc:
+            # bleak-esphome's own 30 s limit, should ours not apply.
+            if "timeout" in str(exc).lower():
+                self._note_pairing_hang()
+                raise _PairingHang(str(exc)) from exc
+            raise
+
+    def _note_pairing_hang(self) -> None:
+        self._pairing_hang_at = time.monotonic()
+        if self._awaiting_connect_press:
+            _LOGGER.info(
+                "%s accepted pairing but did not finish it (Connect is pressed) "
+                "— retrying in %.0fs",
+                self.address, _PAIRING_HANG_RETRY_S,
+            )
+
+    def _recent_pairing_hang(self) -> bool:
+        return (
+            self._pairing_hang_at > 0
+            and time.monotonic() - self._pairing_hang_at < _PAIRING_HANG_WINDOW_S
+        )
+
     def _note_auth_refusal(self, exc: BaseException) -> None:
         """Count an attempt the gateway refused with insufficient authentication.
 
@@ -2964,7 +3023,10 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.address,
         )
         self._cancel_reconnect()
-        self.hass.async_create_task(self._connect_after_connect_press())
+        self.hass.async_create_background_task(
+            self._connect_after_connect_press(),
+            f"ha_onecontrol connect after Connect pressed {self.address}",
+        )
 
     async def _connect_after_connect_press(self) -> None:
         try:
@@ -3568,7 +3630,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     else:
                         _LOGGER.debug("Requesting BLE pair (PushButton) with %s", self.address)
                     if hasattr(client, "pair"):
-                        paired = await client.pair()
+                        paired = await self._pair(client)
                         _LOGGER.info("BLE pair() result: %s", paired)
                         if not paired and self._link_via_proxy:
                             # The bond lives on the proxy, where BlueZ cannot
@@ -3622,6 +3684,12 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                             "X180T BLE pair() failed: %s — continuing without BLE bond",
                             exc,
                         )
+                    elif isinstance(exc, _PairingHang):
+                        # The link is stuck mid-pairing; end this attempt now
+                        # (the retry comes within seconds while waiting for
+                        # Connect).
+                        _LOGGER.warning("pair() failed: %s", exc)
+                        raise
                     else:
                         _LOGGER.warning("pair() failed: %s — continuing", exc)
                 finally:
@@ -5657,12 +5725,15 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self.connection_source,
                 )
                 try:
-                    paired = await client.pair()
+                    paired = await self._pair(client)
                 except Exception as pair_exc:  # noqa: BLE001
                     _LOGGER.warning(
                         "Step 1: pair() through proxy %s failed: %s",
                         self.connection_source, pair_exc,
                     )
+                    if isinstance(pair_exc, _PairingHang):
+                        # Stuck mid-pairing: end the attempt now.
+                        raise
                     return
                 _LOGGER.info("Step 1: pair() through proxy result: %s", paired)
                 try:
@@ -6777,7 +6848,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # For CAN BLE gateways, add extra delay on first reconnect to let BlueZ settle
         # after the disconnect. CAN BLE disconnects can leave BlueZ in "InProgress" state
         # if we reconnect too quickly.
-        if self._awaiting_connect_press:
+        if self._awaiting_connect_press and self._recent_pairing_hang():
+            # Connect is pressed (the gateway just accepted a pairing and
+            # hung): retry while its window is still open.
+            delay = _PAIRING_HANG_RETRY_S
+        elif self._awaiting_connect_press:
             # Pairing is gone; only Connect on the panel brings it back.  Try
             # now and then, plus at once when the pairing window opens.
             delay = _AWAITING_CONNECT_RETRY_S
@@ -6799,8 +6874,12 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "Scheduling reconnect in %.0fs (attempt %d, gen=%d, instance=%s)",
             delay, self._consecutive_failures, generation, self._instance_tag,
         )
-        self._reconnect_task = self.hass.async_create_task(
-            self._reconnect_with_delay(delay, generation)
+        # A background task: Home Assistant's startup does not wait for it
+        # (a gateway refusing every connection held startup for 5 minutes,
+        # issue #24).
+        self._reconnect_task = self.hass.async_create_background_task(
+            self._reconnect_with_delay(delay, generation),
+            f"ha_onecontrol reconnect {self.address}",
         )
 
     async def _reconnect_with_delay(self, delay: float, generation: int) -> None:
@@ -6887,4 +6966,16 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 await self.async_connect()
             except BleakError as exc:
                 _LOGGER.warning("Reconnect failed: %s", exc)
+        elif (
+            self._awaiting_connect_press
+            and not self._connected
+            and not self._closed
+            and not self._connect_lock.locked()
+            and (self._reconnect_task is None or self._reconnect_task.done())
+        ):
+            # Waiting for Connect, the slow retry is the only thing that
+            # reconnects; if its chain broke (an attempt cancelled by a
+            # disconnect without a new one scheduled), restart it.
+            _LOGGER.debug("No retry pending while waiting for Connect — scheduling one")
+            self._schedule_reconnect()
         return self._build_data()
